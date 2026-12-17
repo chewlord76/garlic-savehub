@@ -1,0 +1,1099 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Garlic SaveHub — PS5 On-Console Save Manager</title>
+<style>
+  :root {
+    --bg: #0a0e17;
+    --bg-2: #121826;
+    --bg-3: #1b2438;
+    --border: #2a3752;
+    --text: #eef3ff;
+    --muted: #93a6cb;
+    --accent: #4f8cff;
+    --accent-2: #22d3ee;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at top right, #172440 0%, var(--bg) 60%);
+    color: var(--text);
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+  :focus-visible {
+    outline: 3px solid var(--accent-2);
+    outline-offset: 2px;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 24px;
+    background: rgba(18, 24, 38, 0.94);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 42px; height: 42px; border-radius: 11px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    display: grid; place-items: center; font-weight: 800; color: #08101e; font-size: 1.1rem;
+  }
+  .brand h1 { margin: 0; font-size: 1.22rem; letter-spacing: -0.02em; }
+  .brand small { color: var(--muted); font-size: 0.8rem; display: block; }
+  .status-pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pill {
+    font-size: 0.8rem; padding: 5px 12px; border-radius: 999px;
+    background: var(--bg-3); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { border-color: rgba(34,197,94,0.5); color: #86efac; }
+  .pill.warn { border-color: rgba(245,158,11,0.5); color: #fde68a; }
+  .pill.err { border-color: rgba(239,68,68,0.5); color: #fca5a5; }
+  nav.tabs {
+    display: flex; gap: 10px; padding: 14px 24px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 14, 23, 0.85);
+    overflow-x: auto;
+  }
+  .tab-btn {
+    border: 2px solid var(--border);
+    background: var(--bg-2);
+    color: var(--muted);
+    padding: 11px 18px;
+    border-radius: 12px;
+    cursor: pointer;
+    font-weight: 700;
+    font-size: 0.95rem;
+    white-space: nowrap;
+  }
+  .tab-btn.active {
+    background: linear-gradient(135deg, rgba(79,140,255,0.28), rgba(34,211,238,0.18));
+    border-color: var(--accent);
+    color: var(--text);
+  }
+  main { max-width: 1260px; margin: 0 auto; padding: 22px 24px 64px; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(350px, 1fr)); gap: 18px; }
+  .card {
+    background: var(--bg-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px;
+    margin-bottom: 18px;
+  }
+  .card h2, .card h3 { margin: 0 0 10px; font-size: 1.08rem; }
+  .muted { color: var(--muted); font-size: 0.88rem; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  input[type="text"], input[type="password"], input[type="number"], select {
+    width: 100%;
+    padding: 11px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 0.95rem;
+    font-family: inherit;
+  }
+  .input-grow { flex: 1; min-width: 220px; }
+  button {
+    border: 1px solid var(--border);
+    background: var(--bg-3);
+    color: var(--text);
+    padding: 11px 16px;
+    border-radius: 10px;
+    font-weight: 700;
+    font-size: 0.92rem;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(135deg, var(--accent), #2563eb);
+    border-color: transparent;
+    color: #fff;
+  }
+  .btn-ok { background: rgba(34,197,94,0.2); border-color: rgba(34,197,94,0.55); color: #86efac; }
+  .btn-warn { background: rgba(245,158,11,0.2); border-color: rgba(245,158,11,0.55); color: #fde68a; }
+  .btn-err { background: rgba(239,68,68,0.2); border-color: rgba(239,68,68,0.55); color: #fca5a5; }
+  .list-item {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 10px; padding: 12px 14px; border-radius: 10px;
+    background: var(--bg); border: 1px solid var(--border); margin-top: 8px;
+  }
+  .badge {
+    display: inline-block; font-size: 0.74rem; font-weight: 700;
+    padding: 3px 8px; border-radius: 6px; text-transform: uppercase;
+    background: rgba(79,140,255,0.2); color: #93c5fd; border: 1px solid rgba(79,140,255,0.38);
+  }
+  .badge.ps4 { background: rgba(168,85,247,0.2); color: #d8b4fe; border-color: rgba(168,85,247,0.38); }
+  .badge.usb { background: rgba(34,211,238,0.18); color: #67e8f9; border-color: rgba(34,211,238,0.38); }
+  .badge.ok { background: rgba(34,197,94,0.2); color: #86efac; border-color: rgba(34,197,94,0.45); }
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 0.84rem;
+  }
+  pre {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    overflow-x: auto;
+    max-height: 280px;
+  }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 99;
+    max-width: 480px; padding: 14px 18px; border-radius: 12px;
+    background: var(--bg-3); border: 2px solid var(--accent);
+    box-shadow: 0 12px 32px rgba(0,0,0,0.55);
+    display: none; font-weight: 600;
+  }
+  .toast.show { display: block; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  label.field { display: block; margin: 10px 0 4px; font-size: 0.86rem; color: var(--muted); font-weight: 600; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <div class="logo">GS</div>
+    <div>
+      <h1>Garlic SaveHub <span class="badge">PS5 Standalone · FW 13.60</span></h1>
+      <small>100% On-Console Save Downloader · Garlic Library · PC-to-PS5 Trial &amp; Error Lab</small>
+    </div>
+  </div>
+  <div class="status-pills">
+    <span id="pill-account" class="pill">Account: checking...</span>
+    <span id="pill-ppr" class="pill">PFS/PPR: ...</span>
+    <span id="pill-garlic" class="pill">GarlicSaves: checking...</span>
+    <span id="pill-usb" class="pill">USB: ...</span>
+    <button onclick="refreshAll()">Refresh</button>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="tab-btn active" onclick="switchTab('library', this)">1. Save Library (Any Game)</button>
+  <button class="tab-btn" onclick="switchTab('pclab', this)">2. PC &rarr; PS5 Save Lab</button>
+  <button class="tab-btn" onclick="switchTab('mysaves', this)">3. My PS5 Saves &amp; Rollback</button>
+  <button class="tab-btn" onclick="switchTab('setup', this)">4. GarlicSaves Login &amp; 13.60 Status</button>
+</nav>
+
+<main>
+
+  <!-- TAB 1: SAVE LIBRARY -->
+  <section id="tab-library" class="panel active">
+    <div class="card">
+      <h2>Search Any PS5 or PS4 Game (67,000+ Titles)</h2>
+      <p class="muted">
+        Runs directly on your PS5. Search any game by name (<code>Elden Ring</code>, <code>Cyberpunk</code>, <code>GTA V</code>) or Title ID (<code>PPSA04610</code>), or pick from games already installed on your PS5.
+      </p>
+      <div class="row">
+        <input id="lib-search" class="input-grow" type="text" placeholder="Search any PS5 / PS4 game or Title ID..." onkeydown="if(event.key==='Enter')searchGames()">
+        <button class="btn-primary" onclick="searchGames()">Search All Titles</button>
+        <button onclick="showInstalledGames()">My Installed PS5 Games</button>
+      </div>
+      <div id="lib-title-results" style="margin-top:12px;"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>Target Save Slot on Your PS5</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0;">
+          <label style="flex:1;min-width:210px;padding:10px;border:1px solid var(--accent);border-radius:8px;background:rgba(139,92,246,0.12);cursor:pointer;">
+            <input type="radio" name="lib-install-mode" value="new_slot" checked onchange="updateInstallModeUi()">
+            <strong>Brand-New Slot (Recommended)</strong>
+            <div class="muted" style="font-size:0.8rem;margin-top:3px;">Creates a brand-new slot with its own title &amp; icon. <strong>Never touches your existing saves!</strong></div>
+          </label>
+          <label style="flex:1;min-width:210px;padding:10px;border:1px solid var(--border);border-radius:8px;cursor:pointer;">
+            <input type="radio" name="lib-install-mode" value="overwrite" onchange="updateInstallModeUi()">
+            <strong>Overwrite Existing Slot</strong>
+            <div class="muted" style="font-size:0.8rem;margin-top:3px;">Replaces save files inside the slot picked below (creates an auto-backup snapshot first).</div>
+          </label>
+        </div>
+        <div id="lib-mode-help" class="muted" style="font-size:0.83rem;margin-bottom:8px;">
+          Pick any existing slot of the same game below as a <strong>Donor Template</strong> (supplies your console's signed <code>keystone</code> &amp; filesystem size). Garlic SaveHub copies nothing over it and writes the download into a fresh slot.
+        </div>
+        <label class="field">Selected Title ID</label>
+        <input id="lib-selected-tid" type="text" placeholder="e.g. PPSA38500 or CUSA00419">
+        <label id="lib-slot-label" class="field">Donor Template Slot (Never Modified)</label>
+        <select id="lib-target-slot"></select>
+        <div id="lib-newslot-opts" style="margin-top:8px;">
+          <label class="field">Custom New Slot Directory Name (Optional)</label>
+          <input id="lib-custom-dir" type="text" placeholder="Leave blank for automatic (e.g. SAVEDATASARC0000 / 0004)">
+        </div>
+        <div id="lib-overwrite-opts" class="row" style="margin-top:10px;display:none;">
+          <label style="font-size:0.86rem;"><input id="lib-keep-sfo" type="checkbox" checked> Keep donor <code>sce_sys/param.sfo</code> (keeps slot menu name)</label>
+          <label style="font-size:0.86rem;"><input id="lib-auto-snap" type="checkbox" checked> Auto-snapshot before overwrite</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Install from Direct URL or exFAT USB</h3>
+        <p class="muted">Download a save ZIP straight from any URL on the PS5, or browse a ZIP on your plugged-in exFAT USB stick (<code>/mnt/usb0</code>).</p>
+        <label class="field">Direct Save ZIP URL</label>
+        <div class="row">
+          <input id="lib-zip-url" class="input-grow" type="text" placeholder="https://.../save.zip">
+          <button class="btn-ok" onclick="installFromUrl()">Download &amp; Install</button>
+        </div>
+        <label class="field">Or Pick ZIP from exFAT USB / SSD</label>
+        <div class="row">
+          <button onclick="browseFs('lib-fs-browser', '/mnt/usb0', 'zip')">Browse /mnt/usb0</button>
+          <button onclick="browseFs('lib-fs-browser', '/data', 'zip')">Browse /data</button>
+        </div>
+        <div id="lib-fs-browser" style="margin-top:8px;"></div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>GarlicSaves Library (<code>garlicsaves.com/savedb</code>)</h3>
+        <p class="muted">Community PS5 &amp; PS4 saves fetched directly from your PS5. Searches by game name across all regions.</p>
+        <div class="row">
+          <input id="garlic-q" class="input-grow" type="text" placeholder="Filter SaveDB (e.g. Grand Theft Auto, Outlaws, Mafia)..." onkeydown="if(event.key==='Enter')searchGarlicSaveDB()">
+          <button class="btn-primary" onclick="searchGarlicSaveDB(undefined, 1)">Search</button>
+          <button onclick="document.getElementById('garlic-q').value='';searchGarlicSaveDB('', 1)">Browse All</button>
+        </div>
+        <div id="garlic-savedb-results" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="card">
+        <h3>Apollo Save Database (PS4 Compat on PS5)</h3>
+        <p class="muted">Fetches directly on PS5 from <code>bucanero/apollo-saves</code> on GitHub. PS4 <code>CUSA</code> saves install into PS4 slots on PS5!</p>
+        <div class="row">
+          <button class="btn-primary" onclick="searchApolloDB()">Search Apollo Saves</button>
+          <span id="apollo-status" class="muted"></span>
+        </div>
+        <div id="apollo-results" style="margin-top:10px;"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: PC -> PS5 SAVE LAB -->
+  <section id="tab-pclab" class="panel">
+    <div class="card">
+      <h2>PC &rarr; PS5 Save Lab (100% On-Console)</h2>
+      <p class="muted">
+        Put any PC save (from Steam, Epic, or Nexus Mods) onto an exFAT USB stick (<code>/mnt/usb0</code>) or <code>/data/</code>, inspect the target PS5 save slot, pick a transform preset, and test on PS5.
+        Every trial auto-snapshots your original save so you can roll back in 1 click.
+      </p>
+      <div class="grid-2">
+        <div>
+          <label class="field">Step 1: Choose Target PS5 / PS4 Save Slot</label>
+          <div class="row">
+            <select id="lab-slot" class="input-grow" onchange="labSlotChanged()"></select>
+            <button class="btn-primary" onclick="inspectLabSlot()">Inspect Slot Files</button>
+          </div>
+          <div id="lab-slot-info" style="margin-top:10px;"></div>
+        </div>
+
+        <div>
+          <label class="field">Step 2: Pick PC Save File from exFAT USB or PS5 SSD</label>
+          <div class="row">
+            <button class="btn-primary" onclick="browseFs('lab-fs-browser', '/mnt/usb0', 'pc')">Browse USB (/mnt/usb0)</button>
+            <button onclick="browseFs('lab-fs-browser', '/mnt/usb1', 'pc')">/mnt/usb1</button>
+            <button onclick="browseFs('lab-fs-browser', '/data', 'pc')">/data</button>
+          </div>
+          <div id="lab-fs-browser" style="margin-top:8px;"></div>
+          <label class="field">Selected PC Save Path on PS5</label>
+          <input id="lab-pc-path" type="text" placeholder="/mnt/usb0/my_pc_save.sav">
+          <div id="lab-pc-inspect" class="muted" style="margin-top:8px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Step 3: PC-to-PS5 Transform &amp; Trial-and-Error Controls</h3>
+      <div class="grid-2">
+        <div>
+          <label class="field">Conversion Preset</label>
+          <select id="lab-preset">
+            <option value="raw">Raw Direct Swap (Unreal .sav / GVAS / RE Engine / Unity)</option>
+            <option value="gtav_pc_ps">GTA V: PC &rarr; PS4/PS5 (Shift PSIN header 0x108 &rarr; 0x114)</option>
+            <option value="rdr2_pc_ps">RDR 2: PC &rarr; PS4/PS5 (Shift RSAV header 0x110 &rarr; 0x120)</option>
+            <option value="donor_hdr">Copy First N Bytes from Donor PS5 Save Header</option>
+            <option value="strip_prepend">Custom Strip / Prepend Bytes (Trial &amp; Error)</option>
+          </select>
+
+          <label class="field">Target Internal File in Mounted PS5 Save</label>
+          <select id="lab-target-file" onchange="document.getElementById('lab-target-custom').value=this.value"></select>
+          <input id="lab-target-custom" type="text" placeholder="e.g. memory.dat or SaveSlot0.sav" style="margin-top:6px;">
+        </div>
+
+        <div>
+          <div class="row">
+            <div style="flex:1">
+              <label class="field">Strip Leading Bytes (PC)</label>
+              <input id="lab-strip" type="number" value="0" min="0">
+            </div>
+            <div style="flex:1">
+              <label class="field">Prepend Bytes (Zero / Donor)</label>
+              <input id="lab-prepend" type="number" value="0" min="0">
+            </div>
+          </div>
+          <label class="field">Options</label>
+          <div class="row">
+            <label style="font-size:0.86rem;"><input id="lab-pad-donor" type="checkbox"> Pad/Trim to exact donor file size</label>
+            <label style="font-size:0.86rem;"><input id="lab-backup" type="checkbox" checked> Auto-Snapshot before inject</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="row" style="margin-top:16px;">
+        <button class="btn-primary" onclick="runLabInjectFromFs()">Inject &amp; Test on PS5</button>
+        <button class="btn-warn" onclick="rollbackLastSnapshot()">Instant Rollback Last Snapshot</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Trial &amp; Error Log</h3>
+      <div id="lab-history" class="muted">No trials run yet in this session.</div>
+    </div>
+  </section>
+
+  <!-- TAB 3: MY PS5 SAVES & ROLLBACK -->
+  <section id="tab-mysaves" class="panel">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <h2>Installed Saves on PS5 &amp; USB</h2>
+        <div class="row">
+          <input id="my-filter" type="text" placeholder="Filter by title / ID..." style="width:220px;" oninput="renderMySaves()">
+          <button onclick="loadConsoleSaves()">Rescan Saves</button>
+        </div>
+      </div>
+      <div id="my-saves-list" style="margin-top:10px;"></div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <h2>Safety Snapshots &amp; 1-Click Rollback</h2>
+        <button onclick="loadSnapshots()">Refresh Snapshots</button>
+      </div>
+      <div id="snapshots-list" style="margin-top:10px;"></div>
+    </div>
+  </section>
+
+  <!-- TAB 4: GARLICSAVES LOGIN & 13.60 STATUS -->
+  <section id="tab-setup" class="panel">
+    <div class="grid-2">
+      <div class="card">
+        <h3>Sign In to GarlicSaves.com (Directly from PS5)</h3>
+        <p class="muted">Your session cookie is saved locally on your PS5 SSD (<code>/data/savehub/garlic_cookie.txt</code>) so you can browse &amp; install saves from Garlic Library anytime without a PC.</p>
+        <label class="field">GarlicSaves Username</label>
+        <input id="gs-user" type="text" placeholder="Your garlicsaves.com username">
+        <label class="field">GarlicSaves Password</label>
+        <input id="gs-pass" type="password" placeholder="Your password">
+        <div class="row" style="margin-top:10px;">
+          <button class="btn-primary" onclick="loginGarlic()">Sign In on PS5</button>
+          <button class="btn-err" onclick="logoutGarlic()">Sign Out</button>
+        </div>
+        <label class="field" style="margin-top:16px;">Or Paste Session Cookie Manually</label>
+        <div class="row">
+          <input id="gs-cookie" type="password" class="input-grow" placeholder="session=...">
+          <button onclick="saveGarlicCookie()">Save Cookie</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>PS5 FW 13.60 (Relapse) Console Diagnostics</h3>
+        <pre id="sysinfo-pre">Loading console diagnostics...</pre>
+        <div class="row" style="margin-top:10px;">
+          <button onclick="loadLog()">View PS5 Console Log</button>
+        </div>
+        <pre id="console-log-pre" style="margin-top:10px; display:none;"></pre>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const state = {
+  sysinfo: null,
+  saves: [],
+  snapshots: [],
+  apolloGames: null,
+  inspectedFiles: [],
+  lastSnapshotId: '',
+  trials: []
+};
+
+function toast(msg, kind) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = kind === 'err' ? 'var(--err)' : kind === 'warn' ? 'var(--warn)' : 'var(--ok)';
+  el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 4500);
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtSize(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function switchTab(id, btn) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  if (btn) btn.classList.add('active');
+}
+
+async function apiJson(url, opts) {
+  const r = await fetch(url, opts);
+  const txt = await r.text();
+  try { return JSON.parse(txt); }
+  catch { throw new Error(txt || ('HTTP ' + r.status)); }
+}
+
+async function ps5FetchJson(targetUrl) {
+  return await apiJson('/api/fetch_url', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: targetUrl })
+  });
+}
+
+async function ps5FetchText(targetUrl) {
+  const r = await fetch('/api/fetch_url', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: targetUrl })
+  });
+  return await r.text();
+}
+
+async function loadSysinfo() {
+  try {
+    const d = await apiJson('/api/sysinfo');
+    state.sysinfo = d;
+    document.getElementById('sysinfo-pre').textContent = JSON.stringify(d, null, 2);
+    const pa = document.getElementById('pill-account');
+    if (d.account && d.account.ok) {
+      pa.textContent = d.account.username + ' (' + d.account.account_id + ')';
+      pa.className = 'pill ok';
+    } else {
+      pa.textContent = 'Account: local/offline';
+      pa.className = 'pill warn';
+    }
+    const pp = document.getElementById('pill-ppr');
+    pp.textContent = 'PprCreate:' + (d.ppr_create ? 'OK' : 'NO') + ' · pfsmgr:' + (d.pfsmgr ? 'OK' : 'NO');
+    pp.className = 'pill ' + (d.pfsmgr ? 'ok' : 'err');
+    const pu = document.getElementById('pill-usb');
+    pu.textContent = d.usb && d.usb.length ? ('USB: ' + d.usb.map(u => 'usb' + u).join(',')) : 'USB: none';
+    pu.className = 'pill ' + (d.usb && d.usb.length ? 'ok' : '');
+  } catch (e) {
+    document.getElementById('sysinfo-pre').textContent = 'Error loading sysinfo: ' + e.message;
+  }
+}
+
+async function loadGarlicStatus() {
+  try {
+    const d = await apiJson('/api/garlic_status');
+    const pg = document.getElementById('pill-garlic');
+    pg.textContent = d.logged_in ? 'GarlicSaves: Signed In' : 'GarlicSaves: Not Signed In';
+    pg.className = 'pill ' + (d.logged_in ? 'ok' : 'warn');
+  } catch {}
+}
+
+async function loadConsoleSaves() {
+  const d = await apiJson('/api/saves');
+  state.saves = (d.saves || []).map((s, idx) => ({ ...s, idx }));
+  populateSlotSelectors();
+  renderMySaves();
+}
+
+function populateSlotSelectors() {
+  const tidFilter = (document.getElementById('lib-selected-tid').value || '').trim().toUpperCase();
+  const libSel = document.getElementById('lib-target-slot');
+  const labSel = document.getElementById('lab-slot');
+  const consoleSaves = state.saves.filter(s => !s.is_usb);
+
+  const sorted = [...consoleSaves].sort((a, b) => {
+    const am = tidFilter && a.title_id === tidFilter ? 0 : 1;
+    const bm = tidFilter && b.title_id === tidFilter ? 0 : 1;
+    return am - bm || a.title_id.localeCompare(b.title_id);
+  });
+
+  const opts = sorted.length
+    ? sorted.map(s => `<option value="${s.idx}">[${s.type.toUpperCase()}] ${esc(s.title_id)} ${s.title_name ? '— ' + esc(s.title_name) : ''} / ${esc(s.save_name)} (user ${esc(s.user_id)})</option>`).join('')
+    : '<option value="-1">No saves found on PS5 yet — boot a game once to create a slot</option>';
+  libSel.innerHTML = opts;
+  labSel.innerHTML = opts;
+}
+
+function renderMySaves() {
+  const q = (document.getElementById('my-filter').value || '').trim().toLowerCase();
+  const list = document.getElementById('my-saves-list');
+  const filtered = state.saves.filter(s =>
+    !q || s.title_id.toLowerCase().includes(q) || (s.title_name || '').toLowerCase().includes(q) || s.save_name.toLowerCase().includes(q)
+  );
+  if (!filtered.length) {
+    list.innerHTML = '<div class="muted">No matching saves found.</div>';
+    return;
+  }
+  list.innerHTML = filtered.map(s => `
+    <div class="list-item">
+      <div>
+        <div>
+          <span class="badge ${s.type === 'ps4' ? 'ps4' : ''}">${esc(s.type)}</span>
+          ${s.usb ? '<span class="badge usb">USB</span>' : ''}
+          <strong>${esc(s.title_name || s.title_id)}</strong>
+          <span class="muted">(${esc(s.title_id)} / ${esc(s.save_name)})</span>
+        </div>
+        <div class="muted">${esc(s.path)}</div>
+      </div>
+      <div class="row">
+        <button onclick="sendToLab(${s.idx})">Open in PC Lab</button>
+        <button onclick="createSnapshot(${s.idx})">Snapshot</button>
+        ${!s.usb ? `<button onclick="exportUsb(${s.idx})">Export to USB</button>` : ''}
+      </div>
+    </div>
+  `).join('');
+}
+
+async function loadSnapshots() {
+  const d = await apiJson('/api/snapshots');
+  state.snapshots = (d.snapshots || []).sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+  const el = document.getElementById('snapshots-list');
+  if (!state.snapshots.length) {
+    el.innerHTML = '<div class="muted">No safety snapshots yet. Snapshots are created automatically before injecting saves.</div>';
+    return;
+  }
+  el.innerHTML = state.snapshots.map(sn => `
+    <div class="list-item">
+      <div>
+        <strong>${esc(sn.title_name || sn.title_id)}</strong>
+        <span class="muted">${esc(sn.title_id)} / ${esc(sn.save_name)} · ${esc(sn.timestamp)} · ${fmtSize(sn.size || 0)}</span>
+        <div class="muted">Target: <code>${esc(sn.original_path)}</code></div>
+      </div>
+      <button class="btn-warn" onclick="rollbackSnapshot('${esc(sn.id)}')">Restore Snapshot</button>
+    </div>
+  `).join('');
+}
+
+async function createSnapshot(idx) {
+  toast('Creating safety snapshot...');
+  const d = await apiJson('/api/snapshot?idx=' + idx, { method: 'POST' });
+  if (d.error) return toast(d.error, 'err');
+  state.lastSnapshotId = d.id;
+  toast('Snapshot saved: ' + d.id, 'ok');
+  loadSnapshots();
+}
+
+async function rollbackSnapshot(id) {
+  const d = await apiJson('/api/rollback?id=' + encodeURIComponent(id), { method: 'POST' });
+  if (d.error) return toast(d.error, 'err');
+  toast('Snapshot restored cleanly!', 'ok');
+  loadConsoleSaves();
+}
+
+async function rollbackLastSnapshot() {
+  if (!state.lastSnapshotId) {
+    await loadSnapshots();
+    if (!state.snapshots.length) return toast('No snapshot available to roll back', 'warn');
+    state.lastSnapshotId = state.snapshots[0].id;
+  }
+  return rollbackSnapshot(state.lastSnapshotId);
+}
+
+async function exportUsb(idx) {
+  const d = await apiJson('/api/dump_usb?idx=' + idx + '&usb=0');
+  if (d.error) return toast(d.error, 'err');
+  toast('Exported decrypted save to ' + d.path, 'ok');
+}
+
+function sendToLab(idx) {
+  document.getElementById('lab-slot').value = String(idx);
+  switchTab('pclab', document.querySelectorAll('.tab-btn')[1]);
+  inspectLabSlot();
+}
+
+/* ── On-Console exFAT USB / SSD File Browser ──────────────────────── */
+async function browseFs(containerId, path, mode) {
+  const box = document.getElementById(containerId);
+  box.innerHTML = `<div class="muted">Scanning ${esc(path)}...</div>`;
+  try {
+    const d = await apiJson('/api/browse_fs?path=' + encodeURIComponent(path));
+    if (d.error) {
+      box.innerHTML = `<div class="muted">${esc(d.error)}</div>`;
+      return;
+    }
+    const parent = path.split('/').slice(0, -1).join('/') || '/';
+    const showUp = (path !== '/mnt/usb0' && path !== '/mnt/usb1' && path !== '/data' && parent.length >= 5);
+    const entries = (d.entries || []).sort((a, b) => (b.is_dir - a.is_dir) || a.name.localeCompare(b.name));
+
+    let html = `<div class="muted" style="margin-bottom:6px;">Folder: <code>${esc(d.path)}</code>` +
+      (showUp ? ` <button onclick="browseFs('${containerId}','${esc(parent)}','${mode}')">&uarr; Up</button>` : '') +
+      `</div>`;
+    if (!entries.length) {
+      box.innerHTML = html + '<div class="muted">(empty folder)</div>';
+      return;
+    }
+    html += entries.slice(0, 40).map(e => {
+      if (e.is_dir) {
+        return `<div class="list-item"><div><strong>[DIR] ${esc(e.name)}</strong></div><button onclick="browseFs('${containerId}','${esc(e.path)}','${mode}')">Open</button></div>`;
+      }
+      if (mode === 'zip') {
+        if (!e.name.toLowerCase().endsWith('.zip')) return '';
+        return `<div class="list-item"><div><code>${esc(e.name)}</code> <span class="muted">(${fmtSize(e.size)})</span></div><button class="btn-ok" onclick="installZipFromFs('${esc(e.path)}')">Install ZIP</button></div>`;
+      }
+      return `<div class="list-item"><div><code>${esc(e.name)}</code> <span class="muted">(${fmtSize(e.size)})</span></div><button class="btn-primary" onclick="selectPcFileFromFs('${esc(e.path)}')">Pick File</button></div>`;
+    }).join('');
+    box.innerHTML = html;
+  } catch (e) {
+    box.innerHTML = `<div class="muted">Browse error: ${esc(e.message)}</div>`;
+  }
+}
+
+function getLibInstallOpts() {
+  const modeEl = document.querySelector('input[name="lib-install-mode"]:checked');
+  const new_slot = !modeEl || modeEl.value === 'new_slot' ? 1 : 0;
+  return {
+    idx: parseInt(document.getElementById('lib-target-slot').value, 10),
+    new_slot,
+    custom_dir: new_slot ? (document.getElementById('lib-custom-dir').value || '').trim() : '',
+    backup: document.getElementById('lib-auto-snap').checked ? 1 : 0,
+    keep_sfo: document.getElementById('lib-keep-sfo').checked ? 1 : 0
+  };
+}
+
+function updateInstallModeUi() {
+  const modeEl = document.querySelector('input[name="lib-install-mode"]:checked');
+  const isNew = !modeEl || modeEl.value === 'new_slot';
+  document.getElementById('lib-newslot-opts').style.display = isNew ? 'block' : 'none';
+  document.getElementById('lib-overwrite-opts').style.display = isNew ? 'none' : 'flex';
+  document.getElementById('lib-slot-label').textContent = isNew
+    ? 'Donor Template Slot (Never Modified)'
+    : 'Existing Save Slot to Overwrite';
+  document.getElementById('lib-mode-help').innerHTML = isNew
+    ? 'Pick any existing slot of the same game below as a <strong>Donor Template</strong> (supplies your console\'s signed <code>keystone</code> &amp; filesystem size). Garlic SaveHub copies nothing over it and writes the download into a fresh slot.'
+    : 'Replaces save payload inside the slot selected below. Keep <strong>Auto-snapshot</strong> checked so you can restore anytime from Tab 3.';
+}
+
+async function installZipFromFs(srcPath) {
+  const opts = getLibInstallOpts();
+  if (isNaN(opts.idx) || opts.idx < 0) return toast('Select a PS5 save slot first', 'warn');
+  toast(opts.new_slot ? 'Creating brand-new PS5 slot from USB ZIP...' : 'Installing USB ZIP into PS5 save slot...');
+  const d = await apiJson('/api/install_zip_from_fs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      idx: opts.idx, src_path: srcPath,
+      new_slot: opts.new_slot, custom_dir: opts.custom_dir,
+      backup: opts.backup, keep_sfo: opts.keep_sfo
+    })
+  });
+  if (d.error) return toast(d.error, 'err');
+  if (d.snapshot_id) state.lastSnapshotId = d.snapshot_id;
+  toast(d.new_slot
+    ? `Created brand-new slot ${d.new_slot} (${d.files} files) — originals untouched!`
+    : `Installed ${d.files} files from USB ZIP!`, 'ok');
+  if (d.new_slot) loadConsoleSaves();
+  loadSnapshots();
+}
+
+async function selectPcFileFromFs(path) {
+  document.getElementById('lab-pc-path').value = path;
+  const d = await apiJson('/api/inspect_fs_file?path=' + encodeURIComponent(path));
+  const el = document.getElementById('lab-pc-inspect');
+  if (d.error) {
+    el.textContent = d.error;
+    return;
+  }
+  el.innerHTML = `Size: <strong>${fmtSize(d.size)}</strong> · Magic: <code>${esc(d.magic_ascii)}</code> (<code>${esc(d.magic_hex)}</code>)<br>Detected: <strong>${esc(d.hint)}</strong>`;
+  toast('Selected ' + path.split('/').pop(), 'ok');
+}
+
+/* ── Tab 1: Game Search & Save Libraries ──────────────────────────── */
+async function showInstalledGames() {
+  const box = document.getElementById('lib-title-results');
+  box.innerHTML = '<div class="muted">Reading /system_data/priv/mms/app.db...</div>';
+  const d = await apiJson('/api/installed_titles');
+  const titles = d.titles || [];
+  if (!titles.length) {
+    box.innerHTML = '<div class="muted">No installed titles found in app.db.</div>';
+    return;
+  }
+  renderTitleResults(titles.map(t => ({
+    title_id: t.title_id,
+    name: t.title_name,
+    platform: t.title_id.startsWith('CUSA') ? 'ps4' : 'ps5',
+    region: t.save_count ? `${t.save_count} slot(s) on PS5` : 'Installed'
+  })));
+}
+
+async function searchGames() {
+  const q = document.getElementById('lib-search').value.trim();
+  if (q.length < 2) return toast('Enter at least 2 characters', 'warn');
+  const box = document.getElementById('lib-title-results');
+  box.innerHTML = '<div class="muted">Searching 67,000+ PlayStation titles from PS5...</div>';
+  try {
+    const data = await ps5FetchJson('https://garlicsaves.com/tools/api/title-search?q=' + encodeURIComponent(q));
+    if (data.error) throw new Error(data.error);
+    renderTitleResults(data.results || []);
+  } catch (e) {
+    box.innerHTML = `<div class="muted">Title search failed (${esc(e.message)}). Check PS5 Wi-Fi/DNS settings.</div>`;
+  }
+}
+
+function renderTitleResults(results) {
+  const box = document.getElementById('lib-title-results');
+  if (!results.length) {
+    box.innerHTML = '<div class="muted">No titles matched.</div>';
+    return;
+  }
+  box.innerHTML = results.slice(0, 25).map(r => {
+    const hasSlot = state.saves.some(s => !s.is_usb && s.title_id === r.title_id);
+    return `
+      <div class="list-item">
+        <div>
+          <span class="badge ${r.platform === 'ps4' ? 'ps4' : ''}">${esc(r.platform || 'ps5')}</span>
+          ${r.region ? `<span class="badge">${esc(r.region)}</span>` : ''}
+          ${hasSlot ? '<span class="badge ok">On Your PS5</span>' : ''}
+          <strong>${esc(r.name)}</strong>
+          <code>${esc(r.title_id)}</code>
+        </div>
+        <button class="btn-primary" onclick="selectGameTitle('${esc(r.title_id)}','${esc(r.name)}')">Select</button>
+      </div>
+    `;
+  }).join('');
+}
+
+function cleanGameName(name) {
+  return String(name || '')
+    .replace(/[™®©]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeGarlicQuery(q) {
+  const s = cleanGameName(q);
+  if (/^gta\s*(6|vi)$/i.test(s)) return 'Grand Theft Auto VI';
+  if (/^gta\s*(5|v)$/i.test(s)) return 'Grand Theft Auto V';
+  return s;
+}
+
+function selectGameTitle(tid, name) {
+  const cleanName = cleanGameName(name);
+  document.getElementById('lib-selected-tid').value = tid;
+  document.getElementById('garlic-q').value = cleanName;
+  populateSlotSelectors();
+  toast('Selected ' + cleanName + ' (' + tid + ')');
+  if (tid.startsWith('CUSA')) searchApolloDB(tid);
+  searchGarlicSaveDB(cleanName, 1);
+}
+
+async function installFromUrl() {
+  const url = document.getElementById('lib-zip-url').value.trim();
+  const opts = getLibInstallOpts();
+  if (!url) return toast('Enter a ZIP URL', 'warn');
+  if (isNaN(opts.idx) || opts.idx < 0) return toast('Select a PS5 save slot first', 'warn');
+
+  toast(opts.new_slot ? 'Downloading & creating brand-new PS5 slot...' : 'PS5 is downloading & installing save...');
+  const d = await apiJson('/api/remote_install', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url, target_idx: opts.idx,
+      new_slot: opts.new_slot, custom_dir: opts.custom_dir,
+      backup: opts.backup, keep_sfo: opts.keep_sfo
+    })
+  });
+  if (d.error) return toast(d.error, 'err');
+  if (d.snapshot_id) state.lastSnapshotId = d.snapshot_id;
+  toast(d.new_slot
+    ? `Created brand-new slot ${d.new_slot} (${d.files} files) — originals untouched!`
+    : `Installed ${d.files} files onto PS5!`, 'ok');
+  if (d.new_slot) loadConsoleSaves();
+  loadSnapshots();
+}
+
+async function searchApolloDB(overrideQ) {
+  const q = (overrideQ || document.getElementById('lib-selected-tid').value || document.getElementById('lib-search').value || '').trim();
+  const status = document.getElementById('apollo-status');
+  const box = document.getElementById('apollo-results');
+  status.textContent = 'Loading from GitHub...';
+  try {
+    if (!state.apolloGames) {
+      const txt = await ps5FetchText('https://raw.githubusercontent.com/bucanero/apollo-saves/master/PS4/games.txt');
+      state.apolloGames = txt.split(/\r?\n/).filter(Boolean).map(line => {
+        const eq = line.indexOf('=');
+        return eq > 0 ? { id: line.slice(0, eq).trim(), name: line.slice(eq + 1).trim() } : null;
+      }).filter(Boolean);
+    }
+    const ql = q.toLowerCase();
+    const matches = state.apolloGames.filter(g => !ql || g.id.toLowerCase().includes(ql) || g.name.toLowerCase().includes(ql)).slice(0, 20);
+    status.textContent = `${matches.length} game(s)`;
+    if (!matches.length) {
+      box.innerHTML = '<div class="muted">No Apollo PS4 saves match that query.</div>';
+      return;
+    }
+    box.innerHTML = matches.map(g => `
+      <div class="list-item">
+        <div><span class="badge ps4">PS4</span> <code>${esc(g.id)}</code> <strong>${esc(g.name)}</strong></div>
+        <button onclick="loadApolloSavesForTitle('${esc(g.id)}')">Browse Saves</button>
+      </div>
+    `).join('');
+  } catch (e) {
+    status.textContent = 'Error';
+    box.innerHTML = '<div class="muted">Failed to load Apollo DB: ' + esc(e.message) + '</div>';
+  }
+}
+
+async function loadApolloSavesForTitle(cusa) {
+  const box = document.getElementById('apollo-results');
+  box.innerHTML = `<div class="muted">Loading saves for ${esc(cusa)}...</div>`;
+  try {
+    const txt = await ps5FetchText(`https://raw.githubusercontent.com/bucanero/apollo-saves/master/PS4/${encodeURIComponent(cusa)}/saves.txt`);
+    const saves = txt.split(/\r?\n/).filter(Boolean).map(line => {
+      const eq = line.indexOf('=');
+      return eq > 0 ? { file: line.slice(0, eq).trim(), desc: line.slice(eq + 1).trim() } : null;
+    }).filter(Boolean);
+    if (!saves.length) {
+      box.innerHTML = '<div class="muted">No saves listed for ' + esc(cusa) + '</div>';
+      return;
+    }
+    box.innerHTML = `<div class="muted" style="margin-bottom:6px;">Saves for <code>${esc(cusa)}</code>:</div>` + saves.map(sv => {
+      const url = `https://raw.githubusercontent.com/bucanero/apollo-saves/master/PS4/${cusa}/${sv.file}`;
+      return `
+        <div class="list-item">
+          <div><strong>${esc(sv.desc)}</strong> <span class="muted">(${esc(sv.file)})</span></div>
+          <button class="btn-ok" onclick="document.getElementById('lib-zip-url').value='${esc(url)}';installFromUrl()">Install to Slot</button>
+        </div>
+      `;
+    }).join('');
+  } catch (e) {
+    box.innerHTML = '<div class="muted">Error loading saves.txt: ' + esc(e.message) + '</div>';
+  }
+}
+
+async function searchGarlicSaveDB(overrideQ, page) {
+  const box = document.getElementById('garlic-savedb-results');
+  const pg = page || 1;
+  const rawQ = (overrideQ !== undefined ? overrideQ : (document.getElementById('garlic-q').value || document.getElementById('lib-search').value || '')).trim();
+  let q = normalizeGarlicQuery(rawQ);
+  if (overrideQ !== undefined) document.getElementById('garlic-q').value = q;
+  box.innerHTML = `<div class="muted">Querying garlicsaves.com/savedb (${q ? esc(q) : 'all'}, page ${pg})...</div>`;
+  try {
+    let d = await apiJson('/api/garlic_savedb?q=' + encodeURIComponent(q) + '&page=' + pg);
+    if (d.error) {
+      box.innerHTML = `<div class="muted">${esc(d.error)}</div>`;
+      return;
+    }
+    let entries = d.entries || [];
+    if (!entries.length && q.includes(' ')) {
+      const shortQ = q.split(' ').slice(0, 2).join(' ');
+      if (shortQ !== q && shortQ.length >= 3) {
+        d = await apiJson('/api/garlic_savedb?q=' + encodeURIComponent(shortQ) + '&page=1');
+        if (!d.error && (d.entries || []).length) {
+          entries = d.entries;
+          q = shortQ;
+        }
+      }
+    }
+    const nav = `<div class="row" style="justify-content:space-between; margin-top:8px;">
+      ${pg > 1 ? `<button onclick="searchGarlicSaveDB('${esc(q)}', ${pg - 1})">&larr; Prev</button>` : '<span></span>'}
+      <span class="muted">Page ${pg}</span>
+      ${entries.length >= 20 ? `<button onclick="searchGarlicSaveDB('${esc(q)}', ${pg + 1})">Next &rarr;</button>` : '<span></span>'}
+    </div>`;
+    if (!entries.length) {
+      box.innerHTML = '<div class="muted">No GarlicSaves SaveDB entries matched "' + esc(q) + '". Try <strong>Browse All</strong> or a shorter keyword.</div>';
+      return;
+    }
+    box.innerHTML = entries.map(e => `
+      <div class="list-item">
+        <div>
+          <span class="badge ${e.platform && e.platform.toLowerCase() === 'ps4' ? 'ps4' : ''}">${esc(e.platform || 'PS5')}</span>
+          <code>${esc(e.title_id)}</code> <strong>${esc(e.title)}</strong>
+          <div class="muted">${esc(e.description || '')}</div>
+        </div>
+        <button class="btn-ok" onclick="installGarlicSave(${e.id})">Download &amp; Install</button>
+      </div>
+    `).join('') + nav;
+  } catch (e) {
+    box.innerHTML = '<div class="muted">Error querying SaveDB: ' + esc(e.message) + '</div>';
+  }
+}
+
+async function installGarlicSave(entryId) {
+  const opts = getLibInstallOpts();
+  if (isNaN(opts.idx) || opts.idx < 0) return toast('Select a PS5 save slot first', 'warn');
+  toast(opts.new_slot
+    ? `Downloading GarlicSave #${entryId} into a brand-new slot...`
+    : `Downloading GarlicSave #${entryId} directly on PS5...`);
+  const d = await apiJson('/api/garlic_install', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      entry_id: entryId, target_idx: opts.idx,
+      new_slot: opts.new_slot, custom_dir: opts.custom_dir,
+      backup: opts.backup, keep_sfo: opts.keep_sfo
+    })
+  });
+  if (d.error) return toast(d.error, 'err');
+  if (d.snapshot_id) state.lastSnapshotId = d.snapshot_id;
+  toast(d.new_slot
+    ? `Created brand-new slot ${d.new_slot} for GarlicSave #${entryId} (${d.files} files)!`
+    : `Installed GarlicSave #${entryId} (${d.files} files)!`, 'ok');
+  if (d.new_slot) loadConsoleSaves();
+  loadSnapshots();
+}
+
+/* ── Tab 2: PC -> PS5 Save Lab ────────────────────────────────────── */
+function labSlotChanged() {
+  state.inspectedFiles = [];
+  document.getElementById('lab-slot-info').innerHTML = '';
+}
+
+async function inspectLabSlot() {
+  const idx = parseInt(document.getElementById('lab-slot').value, 10);
+  if (isNaN(idx) || idx < 0) return toast('No PS5 save slot selected', 'warn');
+  const box = document.getElementById('lab-slot-info');
+  box.innerHTML = '<div class="muted">Mounting &amp; inspecting PS5 save slot...</div>';
+  const d = await apiJson('/api/inspect_slot?idx=' + idx);
+  if (d.error) {
+    box.innerHTML = `<div class="muted">${esc(d.error)}</div>`;
+    return toast(d.error, 'err');
+  }
+  state.inspectedFiles = d.files || [];
+  const payloadFiles = state.inspectedFiles.filter(f => !f.name.startsWith('sce_sys/'));
+  const sel = document.getElementById('lab-target-file');
+  sel.innerHTML = payloadFiles.map(f => `<option value="${esc(f.name)}">${esc(f.name)} (${fmtSize(f.size)})</option>`).join('');
+  if (payloadFiles.length) document.getElementById('lab-target-custom').value = payloadFiles[0].name;
+
+  box.innerHTML = `
+    <div class="muted" style="margin-bottom:6px;">
+      <strong>${esc(d.main_title || d.title_id)}</strong> · Format: <code>${esc(d.format)}</code> · Account: <code>${esc(d.account_id)}</code>
+    </div>
+    <table>
+      <thead><tr><th>Internal File</th><th>Size</th><th>Magic Bytes</th></tr></thead>
+      <tbody>
+        ${state.inspectedFiles.map(f => `
+          <tr>
+            <td><code>${esc(f.name)}</code></td>
+            <td>${fmtSize(f.size)}</td>
+            <td><code>${esc(f.magic_ascii)}</code> <span class="muted">(${esc(f.magic_hex.slice(0,16))})</span></td>
+          </tr>
+        `).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+async function runLabInjectFromFs() {
+  const idx = parseInt(document.getElementById('lab-slot').value, 10);
+  const src_path = document.getElementById('lab-pc-path').value.trim();
+  const rel = document.getElementById('lab-target-custom').value.trim();
+  if (isNaN(idx) || idx < 0) return toast('Select a PS5 save slot first', 'warn');
+  if (!src_path) return toast('Pick a PC save file from USB/SSD first', 'warn');
+  if (!rel) return toast('Specify target internal file path', 'warn');
+
+  const preset = document.getElementById('lab-preset').value;
+  const strip = parseInt(document.getElementById('lab-strip').value || '0', 10);
+  const prepend = parseInt(document.getElementById('lab-prepend').value || '0', 10);
+  const pad_donor = document.getElementById('lab-pad-donor').checked ? 1 : 0;
+  const backup = document.getElementById('lab-backup').checked ? 1 : 0;
+
+  toast('Transforming & injecting PC save on PS5...');
+  const d = await apiJson('/api/inject_from_fs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idx, src_path, rel, preset, strip, prepend, pad_donor, backup })
+  });
+  if (d.error) return toast(d.error, 'err');
+  if (d.snapshot_id) state.lastSnapshotId = d.snapshot_id;
+
+  state.trials.unshift({
+    time: new Date().toLocaleTimeString(),
+    file: src_path.split('/').pop(),
+    rel,
+    preset,
+    bytes: d.bytes,
+    snapshot: d.snapshot_id
+  });
+  document.getElementById('lab-history').innerHTML = state.trials.map((t, i) => `
+    <div class="list-item">
+      <div><strong>Trial #${state.trials.length - i}</strong> (${t.time}) — <code>${esc(t.file)}</code> &rarr; <code>${esc(t.rel)}</code> (${esc(t.preset)}, ${fmtSize(t.bytes)})</div>
+      ${t.snapshot ? `<button class="btn-warn" onclick="rollbackSnapshot('${esc(t.snapshot)}')">Rollback</button>` : ''}
+    </div>
+  `).join('');
+  toast('Injected! Launch the game on PS5 to test.', 'ok');
+  loadSnapshots();
+}
+
+/* ── Tab 4: GarlicSaves Login & Logs ──────────────────────────────── */
+async function loginGarlic() {
+  const username = document.getElementById('gs-user').value.trim();
+  const password = document.getElementById('gs-pass').value;
+  if (!username || !password) return toast('Enter username and password', 'warn');
+  toast('Signing in to garlicsaves.com from PS5...');
+  const d = await apiJson('/api/garlic_login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password })
+  });
+  if (d.error) return toast(d.error, 'err');
+  toast('Signed in to GarlicSaves!', 'ok');
+  loadGarlicStatus();
+}
+
+async function saveGarlicCookie() {
+  const cookie = document.getElementById('gs-cookie').value.trim();
+  if (!cookie) return toast('Paste your session cookie first', 'warn');
+  const d = await apiJson('/api/garlic_login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cookie })
+  });
+  if (d.error) return toast(d.error, 'err');
+  toast('Session cookie saved on PS5!', 'ok');
+  loadGarlicStatus();
+}
+
+async function logoutGarlic() {
+  await apiJson('/api/garlic_logout', { method: 'POST' });
+  toast('Signed out of GarlicSaves', 'ok');
+  loadGarlicStatus();
+}
+
+async function loadLog() {
+  const r = await fetch('/api/log');
+  const txt = await r.text();
+  const pre = document.getElementById('console-log-pre');
+  pre.style.display = 'block';
+  pre.textContent = txt || '(log empty)';
+}
+
+async function refreshAll() {
+  await Promise.all([loadSysinfo(), loadGarlicStatus(), loadConsoleSaves(), loadSnapshots()]);
+}
+
+refreshAll();
+</script>
+</body>
+</html>

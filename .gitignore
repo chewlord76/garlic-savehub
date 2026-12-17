@@ -1,0 +1,12 @@
+*.elf
+*.o
+*.a
+*.exe
+*.out
+*.log
+*.zip
+third_party/bearssl/build/
+src/ui.h
+dist/homebrew/GarlicSaveHub/eboot.elf
+.DS_Store
+Thumbs.db
