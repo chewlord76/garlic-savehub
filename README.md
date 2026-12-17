@@ -1,81 +1,41 @@
 # Garlic SaveHub
 
-> **The First 100% Standalone On-Console PS5 Save Downloader, Brand-New Slot Creator & PC-to-PS5 Save Converter** — running natively on a jailbroken PS5 (**FW 13.60 Relapse**) with **zero PC, phone, or background companion server**.
+**Download & install PS5 and PS4 game saves directly on your jailbroken PS5 — right from your TV, with zero PC, phone, or background app required.**
 
-[![Platform](https://img.shields.io/badge/Platform-PS5%20(FW%2013.60%20Relapse)-6f42c1.svg)](#architecture--how-ps5-saves-work-on-fw-1360)
-[![TLS](https://img.shields.io/badge/TLS-Statically%20Linked%20BearSSL%200.6-0ea5e9.svg)](#why-bearssl-06-zero-kernel-panics)
+No FTP servers. No USB swapping every time you want a save. No resigning tools on Windows. And **zero risk of losing your own saves** — Garlic SaveHub installs downloads into a **brand-new save slot** right next to your existing ones.
+
+[![Platform](https://img.shields.io/badge/Platform-PS5%20(FW%2013.60%20Relapse)-6f42c1.svg)](#under-the-hood-technical-details)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/Download-v1.0.0-16a34a.svg)](../../releases/tag/v1.0.0)
 
 ---
 
-## Why Garlic SaveHub Exists
+## Why People Use This Instead of the Old PC Hassle
 
-Traditional console save tools expect you to run a helper app on a PC or phone, manually transfer ZIPs back and forth, dump encrypted images, unpack archives, guess container formats, resign `param.sfo`, rebuild PFS containers, and overwrite your own hard-earned progress slot just to test a downloaded save.
+1. **Open Garlic SaveHub on your PS5** — the UI opens right in your PS5 browser on your TV (controller-friendly).
+2. **Search any game** — automatically detects games installed on your PS5 or searches **67,000+ PS5 & PS4 titles**.
+3. **Click Download & Install** — downloads directly on your PS5 from **GarlicSaves SaveDB**, **Apollo PS4 SaveDB**, or any direct `.zip` link.
+4. **Play immediately** — creates a **brand-new, signed save slot** alongside your personal saves without touching your own progress.
 
-**Garlic SaveHub brings the entire pipeline natively onto the PS5 itself.** Launch it on your console and everything runs locally on `127.0.0.1:8085`, automatically popping open the PS5's built-in WebKit browser right on your TV so you can browse, download, convert, and install saves using only your DualSense controller.
-
-Even better: Garlic SaveHub doesn't force you to overwrite your personal saves — its **Brand-New Slot** engine creates completely separate, clean, signed PS5 save slots alongside your existing saves while keeping your originals untouched.
-
----
-
-## Exclusive Capabilities
-
-### 1. Create Brand-New PS5 Save Slots (Zero Overwrite)
-Instead of sacrificing an existing save slot:
-- Select **Brand-New Slot (Recommended)** and pick any existing save slot of that game solely as a **read-only donor template** (never modified).
-- Garlic SaveHub extracts the donor's signed `sce_sys/keystone`, `PARAMS` HMAC, `TITLE_ID`, and PFS filesystem geometry.
-- Formats/clones a dedicated save image using native FW 13.60 CoW + `sceFsUfsAllocateSaveData(..., 0x80)` allocation, injects the new payload, patches `SAVEDATA_DIRECTORY`, `SUBTITLE`, `DETAIL`, and `ACCOUNT_ID`, finalizes `PS5PARAM` metadata via `/dev/pfsctldev`, copies `icon0.png`, and registers the new slot directly into `savedata.db`.
-- Automatic non-colliding slot numbering (e.g., if `SAVEDATASARC0001..0003` already exist, it installs safely to `SAVEDATASARC0000` or `SAVEDATASARC0004`) with an atomic non-overwrite guard.
-
-### 2. Built-In TLS Client Powered by BearSSL 0.6 (Zero Kernel Panics)
-Inside jailbroken PS5 payloads on FW 13.60, calling Sony's `libSceHttp2.sprx` / `libSceSsl.sprx` triggered fatal kernel traps (`Fatal trap 12`).
-- Garlic SaveHub rips out `libSceHttp2` / `libSceSsl` completely and statically compiles **BearSSL 0.6** (`third_party/bearssl`) over raw POSIX BSD TCP sockets.
-- Full HTTPS client (`src/http_fetch.c`) with redirect tracking, `chunked` / `Content-Length` decoding, and domain-scoped session cookies (`/data/savehub/garlic_cookie.txt`).
-- Fetches metadata and multi-megabyte save bundles straight onto the PS5 cleanly with **0 panics**.
-
-### 3. Multi-Format Community Save Unpacker (GarlicSaves SaveDB + Apollo + URLs + USB)
-- **67,000+ Title Database + Local Game Detection:** Searches `garlicsaves.com` directly from the PS5 and lists every game installed on your console via `/system_data/priv/mms/app.db`.
-- **GarlicSaves SaveDB (`garlicsaves.com/savedb`):** Sign in on-console, browse community PS5 & PS4 saves, and 1-click download & install.
-- **Smart Container Unwrapping (`src/savehub_ext.c`):** Automatically inspects ZIP bundles in RAM, traverses `<sha256>/dec/` multi-bundle structures, detects donor formats (e.g. `ASAV` vs `JSAV`), unwraps `SLAYER1\0`-encapsulated binaries (such as `dec/chives.dat` → raw `ASAV`), and dynamically maps slot payload names (`SARC0000` → `SARC0004`).
-- **Apollo Save Database (`bucanero/apollo-saves`):** Browse and install thousands of PS4 (`CUSA`) saves from GitHub into PS4 backward-compat slots on your PS5.
-- **Direct ZIP URL & exFAT USB Importer:** Fetch any `.zip` save from the web or browse `/mnt/usb0` .. `/mnt/usb7`.
-
-### 4. On-Console PC → PS5 Save Conversion Lab (`src/pc_convert.c`)
-Experiment with PC saves (Steam / Epic / Nexus Mods) directly from an exFAT USB drive on your TV:
-- Inspect target PS5 slot files & raw hex/ASCII headers (`GVAS`, `BND4`, `PSIN`, `RSAV`, `ASAV`, zlib, etc.).
-- Built-in transform pipeline:
-  - **Raw Direct Swap** (shared-engine Unreal `.sav`, RE Engine, Unity)
-  - **GTA V (`PC → PS4/PS5`)** (`PSIN` header realignment `0x108 → 0x114`)
-  - **RDR 2 (`PC → PS4/PS5`)** (`RSAV` header realignment `0x110 → 0x120`)
-  - **Donor Header Transplant** (copy first `N` bytes from your native PS5 save header)
-  - **Custom Byte Strip / Prepend + Exact Donor Size Pad/Trim**
-
-### 5. Automatic Pre-Overwrite Snapshots & Atomic Rollback
-Even if you intentionally choose **Overwrite Existing Slot** or experiment in the PC Save Lab:
-- Garlic SaveHub saves a pre-flight backup snapshot (`sdimg_*` + `.bin` sealed key if PS4) to `/data/savehub/backups/`.
-- Restoring any snapshot verifies integrity and performs an atomic `.tmp` → `rename()` rollback with 1 click.
+> **100% On-Console:** Once you copy the homebrew app onto your PS5 or USB once, **you never need a PC or phone running again.**
 
 ---
 
-## Architecture & How PS5 Saves Work on FW 13.60
+## Everything Included in One App
 
-| Component | Details |
-| :--- | :--- |
-| **PS5 Save Images** | `/user/home/<uid_hex>/savedata_prospero/<PPSAxxxxx>/sdimg_<dir>` (encrypted PFS CoW image, 96-byte `pfsSKKey` at `0x800`, `PS5PARAM` metadata blob at `0xC00`) |
-| **PS4 Compat Saves** | `/user/home/<uid_hex>/savedata/<CUSAxxxxx>/sdimg_<dir>` + `<dir>.bin` companion key |
-| **Save Metadata DB** | `/system_data/savedata_prospero/<uid_hex>/db/user/savedata.db` + `savedata_prospero_meta/user/<tid>/<dir>_icon0.png` |
-| **Native Mounting** | `/dev/pfsmgr` (`0xc0845302`) key recovery → `sceFsMountSaveData` → `/dev/pfsctldev` `PS5PARAM` finalization (`ps5param.c`, `pfs_rebuild.c`) |
-| **SFO Editing** | Custom in-place UTF-8 & ownership resigner (`src/sfo_account.h`) verified by host unit tests (`tests/test_sfo_patch.c`) |
-| **Web Server & UI** | Multi-threaded native HTTP server on port `8085` serving embedded single-page WebUI (`src/ui.html` → `src/ui.h`) |
+- **1-Click Community Save Downloader:** Sign into **GarlicSaves SaveDB** directly on your PS5, browse **Apollo Save DB** (thousands of PS4 saves), paste any save `.zip` URL, or import `.zip`s from an exFAT USB stick.
+- **Brand-New Slot Creation (Zero Overwrite):** Automatically creates a clean extra save slot (with its own title, description, and icon) using any existing save slot only as a read-only template. Your original saves stay completely untouched.
+- **Auto-Backup Snapshots & 1-Click Rollback:** If you ever choose to overwrite a slot or experiment with files, SaveHub snapshots your original save first so you can undo in one click.
+- **PC → PS5 Save Lab (Optional):** Want to try a Steam/Epic PC save from Nexus Mods? Plug in an exFAT USB stick and convert/test it right from your TV (supports direct swaps, header shifts for GTA V / RDR 2, donor header transplanting, and pad/trim).
 
 ---
 
-## Quick Start on Your PS5
+## Quick Start (2 Minutes, One-Time Setup)
 
-Download the latest release assets from the [**Releases**](../../releases) page (or build from source below):
+Grab the files from [**Releases v1.0.0**](../../releases/tag/v1.0.0):
 
-### Option 1: exFAT USB / Homebrew Launcher (`websrv` / Itemzflow)
-Copy the `GarlicSaveHub` bundle onto your exFAT USB drive (or `/data/homebrew/GarlicSaveHub/` via FTP):
+### Option A: Homebrew Launcher / exFAT USB (`websrv` / Itemzflow)
+Copy the `GarlicSaveHub` folder from `GarlicSaveHub-homebrew-v1.0.0.zip` to `<USB>:\homebrew\GarlicSaveHub\` (or `/data/homebrew/GarlicSaveHub/`):
 ```text
 <USB>:\homebrew\GarlicSaveHub\
   ├── eboot.elf
@@ -83,32 +43,49 @@ Copy the `GarlicSaveHub` bundle onto your exFAT USB drive (or `/data/homebrew/Ga
   ├── param.json
   └── sce_sys\icon0.png
 ```
-Or run on Windows:
+Or from Windows:
 ```powershell
 .\deploy_to_ps5.ps1 -UsbDrive E:
 ```
-Launch **Garlic SaveHub** from the Homebrew Launcher — **no PC needed once copied**.
+Launch **Garlic SaveHub** from Homebrew Launcher on your PS5 and control everything on your TV.
 
-### Option 2: Send ELF Directly via `elfldr` (Port 9021)
+### Option B: Send via `elfldr` (Port 9021)
 ```powershell
 .\deploy_to_ps5.ps1 -Ps5Ip <YOUR_PS5_IP>
 ```
-Pass `--no-browser` if you only want the HTTP UI listening at `http://<YOUR_PS5_IP>:8085` without opening the PS5 WebKit browser.
+Pass `--no-browser` if you want to control it from another browser at `http://<YOUR_PS5_IP>:8085` without auto-opening WebKit on the PS5.
 
 ---
 
-## Building from Source & Running Tests
+## Under the Hood (Technical Details)
 
-Requirements:
-- WSL (Ubuntu) with [`ps5-payload-sdk`](https://github.com/ps5-payload-dev/sdk) installed at `/opt/ps5-payload-sdk`
-- `clang`, `make`, `xxd`
+For developers and modders curious how all of this works natively on **FW 13.60 Relapse** without an external companion PC:
 
-Build both `garlic-savehub.elf` and `dist/homebrew/GarlicSaveHub/eboot.elf`:
+### Statically Linked BearSSL 0.6 Over Raw TCP (Zero Kernel Panics)
+Inside jailbroken ELF payloads on FW 13.60, Sony's `libSceHttp2.sprx` and `libSceSsl.sprx` trigger fatal kernel traps (`Fatal trap 12`). Garlic SaveHub removes both SPRXs completely and compiles **BearSSL 0.6** (`third_party/bearssl`) directly into the payload over POSIX BSD sockets.
+- Custom HTTP/1.1 client (`src/http_fetch.c`) handles redirects, chunked & `Content-Length` transfers, and domain-scoped cookies (`/data/savehub/garlic_cookie.txt`).
+- Fetches multi-megabyte archives over HTTPS straight onto the PS5 with **0 panics**.
+
+### Zero-Overwrite Brand-New Slot Architecture (`savehub_create_new_slot_and_install`)
+1. Mounts the selected local save strictly on a scratch copy (`/data/save_files/`) to read its signed `sce_sys/keystone`, `PARAMS` HMAC, `TITLE_ID`, `ASAV` signature, and PFS CoW geometry.
+2. Allocates/prepares a separate encrypted PPR image via `sceFsUfsAllocateSaveData(..., 0x80)` + FW 13.60 CoW (`0x80109115`) / CoW donor-clone fallback.
+3. Inspects incoming archives in RAM (`miniz`), traverses GarlicSaves `<sha256>/dec/` multi-bundle structures, unwraps `SLAYER1\0`-encapsulated payloads (e.g., `dec/chives.dat` → raw `ASAV`), and remaps slot filenames (`SARC0000` → `SARC0004`, etc.).
+4. Patches `SAVEDATA_DIRECTORY`, `SUBTITLE`, `DETAIL`, and `ACCOUNT_ID` in `param.sfo` (`src/sfo_account.h`), updates `icon0.png`, unmounts, finalizes `PS5PARAM` metadata via `/dev/pfsctldev`, performs an atomic existence-checked write (`sdimg_<new_dir>`), and inserts full slot metadata into `/system_data/savedata_prospero/<uid>/db/user/savedata.db`.
+
+| Subsystem | Implementation |
+| :--- | :--- |
+| **Native Save Paths** | PS5: `/user/home/<uid>/savedata_prospero/<PPSAxxxxx>/sdimg_<dir>` · PS4: `/user/home/<uid>/savedata/<CUSAxxxxx>/sdimg_<dir>` + `.bin` |
+| **Key & Metadata Layer** | `/dev/pfsmgr` (`0xc0845302`) sealed key recovery · `sceFsMountSaveData` · `/dev/pfsctldev` `PS5PARAM` (`src/CMP/ps5param.c`, `src/CMP/pfs_rebuild.c`) |
+| **Embedded Web Server** | Multi-threaded C server on port `8085` serving compiled-in UI (`src/ui.html` → `src/ui.h`) |
+| **Local Game Indexing** | Reads installed titles from `/system_data/priv/mms/app.db` via SQLite3 |
+
+### Building from Source & Host Tests
+
+Requires WSL (Ubuntu) with [`ps5-payload-sdk`](https://github.com/ps5-payload-dev/sdk) at `/opt/ps5-payload-sdk`, `clang`, `make`, and `xxd`:
 ```powershell
 .\build_ps5.ps1
 ```
-
-Run host unit & TLS integration tests (in WSL):
+Run host unit tests in WSL:
 ```bash
 clang -O2 -Wall -Wextra -Werror src/pc_convert.c tests/test_pc_convert.c -o /tmp/test_pc_convert && /tmp/test_pc_convert
 clang -O2 -Wall -Wextra -Werror -Wno-unused-function tests/test_sfo_patch.c -o /tmp/test_sfo_patch && /tmp/test_sfo_patch
@@ -116,11 +93,8 @@ clang -O2 -Wall -Wextra -Werror -Wno-unused-function tests/test_sfo_patch.c -o /
 
 ---
 
-## Credits & Acknowledgments
+## Credits & License
 
-- **[earthonion/garlic-savemgr](https://github.com/earthonion/garlic-savemgr)** (`@earthonion`, `@c0w-ar`, `@hzhreal`, `@Team-Alua`) — foundational PS5 PFS/CoW/PS5PARAM/SQLite save manager architecture (`src/main.c`, `src/CMP/*`, `src/sfo_account.h`).
-- **[BearSSL 0.6](https://bearssl.org/)** — compact, constant-time TLS 1.2 library that runs cleanly inside sandboxed PS5 payloads without touching Sony's SSL/HTTP2 SPRXs.
-- **[ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk)** — open-source PS5 ELF toolchain & payload SDK.
-- **[GarlicSaves](https://garlicsaves.com/)** & **[Apollo Save DB](https://github.com/bucanero/apollo-saves)** — community save ecosystems.
-
-Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for full terms.
+- Built on PS5 PFS / CoW / `PS5PARAM` / SQLite foundations from **[earthonion/garlic-savemgr](https://github.com/earthonion/garlic-savemgr)** (`@earthonion`, `@c0w-ar`, `@hzhreal`, `@Team-Alua`).
+- Powered by **[ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk)**, **[BearSSL 0.6](https://bearssl.org/)**, **[GarlicSaves](https://garlicsaves.com/)**, and **[Apollo Save DB](https://github.com/bucanero/apollo-saves)**.
+- Licensed under **GNU General Public License v3.0** — see [LICENSE](LICENSE).
