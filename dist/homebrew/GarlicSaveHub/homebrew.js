@@ -1,7 +1,7 @@
 async function main() {
     return {
         mainText: "Garlic SaveHub",
-        secondaryText: "PS5 Save Library & PC Converter (FW 13.60)",
+        secondaryText: "Save Library & PC->PS5/PS4 Auto-Converter (v2.0.0)",
         onclick: async () => {
             await ApiClient.launchApp(window.workingDir + "/eboot.elf");
             return true;

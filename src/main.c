@@ -16,6 +16,7 @@
  #include <signal.h>
  #include <time.h>
  #include <sys/stat.h>
+ #include <sys/statvfs.h>
  #include <sys/mount.h>
  #include <stdatomic.h>
  #include <sys/socket.h>
@@ -49,7 +50,7 @@
  #include "CMP/instance_control.h"
  #include "savehub_ext.h"
 #ifndef GARLIC_VERSION
-#define GARLIC_VERSION "1.0.0"
+#define GARLIC_VERSION "2.0.0"
 #endif
 
  /* ── SDK imports ────────────────────────────────────────────────── */
@@ -1825,9 +1826,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      }
 
      savehub_trace(120, "mount_save: before sceFsMountSaveData(%s -> %s)", mount_src, g_mount_point);
-     signal(SIGPIPE, SIG_DFL);
      int ret = sceFsMountSaveData(&mopt, mount_src, g_mount_point, decrypted_key);
-     signal(SIGPIPE, SIG_IGN);
      savehub_trace(80, "mount_save: after sceFsMountSaveData ret=%d (0x%x) errno=%d", ret, ret, errno);
 
      if (ret >= 0) {
@@ -2285,15 +2284,17 @@ static int valid_slot_dirname(const char *s) {
     return 1;
 }
 
-static int slot_exists_for_title(const char *uid_hex, const char *tid, const char *dir_name) {
+static int slot_exists_for_title(const char *uid_hex, const char *tid,
+                                 const char *dir_name, int is_ps4) {
+    const char *root = is_ps4 ? "savedata" : "savedata_prospero";
     char p[MAX_PATH_LEN];
-    snprintf(p, sizeof(p), "/user/home/%s/savedata_prospero/%s/sdimg_%s", uid_hex, tid, dir_name);
+    snprintf(p, sizeof(p), "/user/home/%s/%s/%s/sdimg_%s", uid_hex, root, tid, dir_name);
     if (access(p, F_OK) == 0) return 1;
-    snprintf(p, sizeof(p), "/user/home/%s/savedata_prospero/%s/sdimg_%s.tmp", uid_hex, tid, dir_name);
+    snprintf(p, sizeof(p), "/user/home/%s/%s/%s/sdimg_%s.tmp", uid_hex, root, tid, dir_name);
     return access(p, F_OK) == 0;
 }
 
-static int choose_new_slot_dir(const char *uid_hex, const char *tid,
+static int choose_new_slot_dir(const char *uid_hex, const char *tid, int is_ps4,
                                const char *donor_dir, const char *zip_dir_hint,
                                const char *custom_dir, char *out, size_t cap,
                                char *err, size_t err_sz) {
@@ -2302,7 +2303,7 @@ static int choose_new_slot_dir(const char *uid_hex, const char *tid,
             snprintf(err, err_sz, "Custom slot directory must be 1-31 alphanumeric/_/- chars");
             return -1;
         }
-        if (slot_exists_for_title(uid_hex, tid, custom_dir)) {
+        if (slot_exists_for_title(uid_hex, tid, custom_dir, is_ps4)) {
             snprintf(err, err_sz, "Slot '%s' already exists; zero-overwrite protection blocked it", custom_dir);
             return -1;
         }
@@ -2310,7 +2311,7 @@ static int choose_new_slot_dir(const char *uid_hex, const char *tid,
         return 0;
     }
     /* 1. Try the ZIP's own directory name if valid and completely unused */
-    if (valid_slot_dirname(zip_dir_hint) && !slot_exists_for_title(uid_hex, tid, zip_dir_hint)) {
+    if (valid_slot_dirname(zip_dir_hint) && !slot_exists_for_title(uid_hex, tid, zip_dir_hint, is_ps4)) {
         snprintf(out, cap, "%s", zip_dir_hint);
         return 0;
     }
@@ -2322,16 +2323,17 @@ static int choose_new_slot_dir(const char *uid_hex, const char *tid,
         size_t blen = strlen(base);
         size_t digits = 0;
         while (digits < blen && isdigit((unsigned char)base[blen - 1 - digits])) digits++;
-        if (digits >= 2 && digits <= 6) {
+        size_t plen = blen - digits;
+        if ((digits >= 2 && digits <= 6) ||
+            (digits == 1 && (plen == 0 || !isalpha((unsigned char)base[plen - 1])))) {
             char prefix[128] = {0};
-            size_t plen = blen - digits;
             if (plen < sizeof(prefix)) {
                 memcpy(prefix, base, plen);
                 prefix[plen] = 0;
                 for (int n = 1; n <= 99; n++) {
                     char cand[128];
                     snprintf(cand, sizeof(cand), "%s%0*d", prefix, (int)digits, n);
-                    if (valid_slot_dirname(cand) && !slot_exists_for_title(uid_hex, tid, cand)) {
+                    if (valid_slot_dirname(cand) && !slot_exists_for_title(uid_hex, tid, cand, is_ps4)) {
                         snprintf(out, cap, "%s", cand);
                         return 0;
                     }
@@ -2342,7 +2344,7 @@ static int choose_new_slot_dir(const char *uid_hex, const char *tid,
     for (int n = 1; n <= 99; n++) {
         char cand[128];
         snprintf(cand, sizeof(cand), "%.24s_NEW%02d", donor_dir, n);
-        if (valid_slot_dirname(cand) && !slot_exists_for_title(uid_hex, tid, cand)) {
+        if (valid_slot_dirname(cand) && !slot_exists_for_title(uid_hex, tid, cand, is_ps4)) {
             snprintf(out, cap, "%s", cand);
             return 0;
         }
@@ -2374,28 +2376,37 @@ static int write_buf_file(const char *path, const uint8_t *buf, size_t len) {
     return 0;
 }
 
-int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, size_t zip_len,
-                                        int entry_id, const char *custom_dir,
+static void save_entry_slot_dir(const save_entry_t *s, char *out, size_t cap) {
+    const char *raw = (s && s->save_name[0]) ? s->save_name : (s ? s->dir_name : "");
+    if (strncmp(raw, "sdimg_", 6) == 0 && raw[6]) raw += 6;
+    snprintf(out, cap, "%s", raw);
+}
+
+int savehub_create_new_slot_with_writer(int donor_idx,
+                                        const char *dir_hint,
+                                        const char *sub_title_in,
+                                        const char *detail_in,
+                                        const char *custom_dir,
+                                        const uint8_t *opt_icon, size_t opt_icon_len,
+                                        savehub_slot_writer_fn writer_cb, void *writer_ctx,
                                         char *out_dir, size_t out_dir_sz,
                                         int *out_files, char *err, size_t err_sz) {
     if (out_dir && out_dir_sz) out_dir[0] = 0;
     if (out_files) *out_files = 0;
     if (err && err_sz) err[0] = 0;
 
-    if (donor_idx < 0 || donor_idx >= g_save_count || !zip_data || zip_len < 22) {
-        snprintf(err, err_sz, "Invalid donor index or empty ZIP buffer");
+    if (donor_idx < 0 || donor_idx >= g_save_count || !writer_cb) {
+        snprintf(err, err_sz, "Invalid donor index or writer callback");
         return -1;
     }
 
     char donor_path[MAX_PATH_LEN], donor_tid[32], donor_uid_hex[16], donor_dir[256];
+    char donor_bin_path[MAX_PATH_LEN] = {0};
     snprintf(donor_path, sizeof(donor_path), "%s", g_saves[donor_idx].path);
     snprintf(donor_tid, sizeof(donor_tid), "%s", g_saves[donor_idx].title_id);
     snprintf(donor_uid_hex, sizeof(donor_uid_hex), "%s", g_saves[donor_idx].user_id);
-    snprintf(donor_dir, sizeof(donor_dir), "%s", g_saves[donor_idx].dir_name);
-    if (g_saves[donor_idx].is_ps4) {
-        snprintf(err, err_sz, "Brand-new slot creation is for PS5 saves (donor must be PS5)");
-        return -1;
-    }
+    save_entry_slot_dir(&g_saves[donor_idx], donor_dir, sizeof(donor_dir));
+    int is_ps4 = g_saves[donor_idx].is_ps4 ? 1 : 0;
     if (!donor_uid_hex[0]) {
         int local_uid = 0;
         sceUserServiceGetForegroundUser(&local_uid);
@@ -2403,61 +2414,64 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
     }
     uint32_t uid = (uint32_t)strtoul(donor_uid_hex, NULL, 16);
 
-    char zip_dir_hint[256] = {0}, zip_payload[256] = {0};
-    uint8_t *zip_sfo = NULL, *zip_icon = NULL;
-    size_t zip_sfo_len = 0, zip_icon_len = 0;
-    savehub_inspect_zip_metadata(zip_data, zip_len,
-                                 zip_dir_hint, sizeof(zip_dir_hint),
-                                 zip_payload, sizeof(zip_payload),
-                                 &zip_sfo, &zip_sfo_len,
-                                 &zip_icon, &zip_icon_len);
-
-    sfo_info_t zip_si;
-    memset(&zip_si, 0, sizeof(zip_si));
-    int has_zip_sfo = (zip_sfo && zip_sfo_len >= 20 &&
-                       parse_sfo_mem(zip_sfo, zip_sfo_len, &zip_si) == 0);
-    if (zip_sfo) { free(zip_sfo); zip_sfo = NULL; }
-
     char new_dir[256] = {0};
-    if (choose_new_slot_dir(donor_uid_hex, donor_tid, donor_dir,
-                            has_zip_sfo && zip_si.dir_name[0] ? zip_si.dir_name : zip_dir_hint,
-                            custom_dir, new_dir, sizeof(new_dir), err, err_sz) < 0) {
-        if (zip_icon) free(zip_icon);
+    if (choose_new_slot_dir(donor_uid_hex, donor_tid, is_ps4, donor_dir,
+                            dir_hint, custom_dir, new_dir, sizeof(new_dir), err, err_sz) < 0) {
         return -1;
     }
 
     mkdir("/data/save_files", 0777);
-    const char *tmp_donor = "/data/save_files/_ns_donor.img";
-    const char *tmp_out = "/data/save_files/_ns_out.img";
+    const char *tmp_donor = "/data/save_files/sdimg_nsdonor";
+    const char *tmp_donor_bin = "/data/save_files/nsdonor.bin";
+    const char *tmp_out = "/data/save_files/sdimg_nsout";
+    const char *tmp_out_bin = "/data/save_files/nsout.bin";
     const char *tmp_icon = "/data/save_files/_ns_icon.png";
     const char *mnt_dir = "/data/mount_sd";
     unlink(tmp_donor);
+    unlink(tmp_donor_bin);
     unlink(tmp_out);
+    unlink(tmp_out_bin);
     unlink(tmp_icon);
 
     if (g_mounted && unmount_save() < 0) {
-        if (zip_icon) free(zip_icon);
         snprintf(err, err_sz, "Could not close previous save mount");
         return -1;
     }
 
     chives_geometry_t geom;
     memset(&geom, 0, sizeof(geom));
-    if (chives_read_image(donor_path, &geom) < 0 || geom.is_ps4) {
-        if (zip_icon) free(zip_icon);
-        snprintf(err, err_sz, "Cannot read donor PS5 save image geometry");
+    if (chives_read_image(donor_path, &geom) < 0) {
+        snprintf(err, err_sz, "Cannot read donor %s save image geometry", is_ps4 ? "PS4" : "PS5");
         return -1;
+    }
+    if (geom.is_ps4) is_ps4 = 1;
+
+    if (is_ps4) {
+        const char *bn = strrchr(donor_path, '/');
+        bn = bn ? bn + 1 : donor_path;
+        if (strncmp(bn, "sdimg_", 6) == 0 && bn[6]) {
+            char sdir[MAX_PATH_LEN];
+            snprintf(sdir, sizeof(sdir), "%s", donor_path);
+            char *sl = strrchr(sdir, '/');
+            if (sl) *(sl + 1) = 0; else sdir[0] = 0;
+            snprintf(donor_bin_path, sizeof(donor_bin_path), "%s%s.bin", sdir, bn + 6);
+        }
+        if (!donor_bin_path[0] || copy_file(donor_bin_path, tmp_donor_bin) < 0) {
+            snprintf(err, err_sz, "Cannot read companion PS4 donor .bin sealed key");
+            return -1;
+        }
+        chmod(tmp_donor_bin, 0755);
     }
 
     if (copy_file(donor_path, tmp_donor) < 0) {
-        if (zip_icon) free(zip_icon);
+        unlink(tmp_donor_bin);
         snprintf(err, err_sz, "Cannot copy donor save to scratch space");
         return -1;
     }
     chmod(tmp_donor, 0755);
     if (mount_by_path_at_checked(tmp_donor, mnt_dir, 1, 1) < 0) {
         unlink(tmp_donor);
-        if (zip_icon) free(zip_icon);
+        unlink(tmp_donor_bin);
         snprintf(err, err_sz, "Failed to mount donor scratch image");
         return -1;
     }
@@ -2488,7 +2502,7 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
     }
 
     int have_donor_icon = 0;
-    if (!zip_icon || zip_icon_len == 0) {
+    if (!opt_icon || opt_icon_len == 0) {
         char ip[MAX_PATH_LEN];
         snprintf(ip, sizeof(ip), "%s/sce_sys/icon0.png", mnt_dir);
         if (copy_file(ip, tmp_icon) == 0) have_donor_icon = 1;
@@ -2519,44 +2533,26 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
 
     if (unmount_save() < 0) {
         unlink(tmp_donor);
+        unlink(tmp_donor_bin);
         unlink(tmp_icon);
-        if (zip_icon) free(zip_icon);
         snprintf(err, err_sz, "Failed to unmount donor scratch image");
         return -1;
     }
     unlink(tmp_donor);
+    unlink(tmp_donor_bin);
 
     if (donor_sfo_len < 20) {
         unlink(tmp_icon);
-        if (zip_icon) free(zip_icon);
-        snprintf(err, err_sz, "Donor save had no readable PS5 param.sfo");
+        snprintf(err, err_sz, "Donor save had no readable param.sfo");
         return -1;
     }
 
     char sub_buf[128], det_buf[256];
-    if (has_zip_sfo && zip_si.sub_title[0]) {
-        snprintf(sub_buf, sizeof(sub_buf), "%s", zip_si.sub_title);
-    } else if (entry_id > 0) {
-        snprintf(sub_buf, sizeof(sub_buf), "Garlic Save #%d", entry_id);
-    } else {
-        snprintf(sub_buf, sizeof(sub_buf), "%s", new_dir);
-    }
-    if (has_zip_sfo && zip_si.detail[0]) {
-        snprintf(det_buf, sizeof(det_buf), "%s", zip_si.detail);
-    } else {
-        snprintf(det_buf, sizeof(det_buf), "%s", donor_si.detail[0] ? donor_si.detail : "Garlic SaveHub slot");
-    }
-
-    const char *mapped_name = NULL;
-    char mapped_buf[128] = {0};
-    if (donor_is_asav) {
-        if (strncmp(new_dir, "SAVEDATA", 8) == 0 && new_dir[8]) {
-            snprintf(mapped_buf, sizeof(mapped_buf), "%s", new_dir + 8);
-        } else {
-            snprintf(mapped_buf, sizeof(mapped_buf), "%s", zip_payload[0] ? zip_payload : new_dir);
-        }
-        mapped_name = mapped_buf;
-    }
+    snprintf(sub_buf, sizeof(sub_buf), "%s",
+             (sub_title_in && sub_title_in[0]) ? sub_title_in : new_dir);
+    snprintf(det_buf, sizeof(det_buf), "%s",
+             (detail_in && detail_in[0]) ? detail_in
+                                         : (donor_si.detail[0] ? donor_si.detail : "Garlic SaveHub slot"));
 
     int phys_sfo = garlic_legacy_geometry_matches(&geom);
     uint64_t img_size = geom.block_count * (uint64_t)geom.block_size_bytes;
@@ -2564,18 +2560,108 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
     snprintf(ss_dir, sizeof(ss_dir), "%s/sce_sys", mnt_dir);
     snprintf(pfs_sfo, sizeof(pfs_sfo), "%s/param.sfo", ss_dir);
 
-    int built_ok = 0, injected = 0;
+    int built_ok = 0, injected = 0, have_ps4_key = 0;
+    uint8_t ps4_sealed_key[96];
+    memset(ps4_sealed_key, 0, sizeof(ps4_sealed_key));
     uint64_t local_aid = 0;
     sfo_info_t final_si;
     memset(&final_si, 0, sizeof(final_si));
     garlic_save_usage_t usage;
     memset(&usage, 0, sizeof(usage));
 
-    /* attempt 0: fresh PPR image with flags=0x80; attempt 1: CoW donor-clone fallback */
+    /* attempt 0: native image creation (PS4 sealed-key PFS or PS5 PPR flags=0x80);
+     * attempt 1: donor-clone fallback preserving genuine sce_sys/keystone */
     for (int attempt = 0; attempt < 2 && !built_ok; attempt++) {
         int is_fresh = 0, prep_ok = 0;
+        have_ps4_key = 0;
         unlink(tmp_out);
-        if (attempt == 0) {
+        unlink(tmp_out_bin);
+        if (is_ps4) {
+            if (attempt == 0) {
+                int nfd = open(tmp_out, O_CREAT | O_TRUNC | O_RDWR, 0777);
+                if (nfd >= 0) {
+                    int alloc_ret = sceFsUfsAllocateSaveData(nfd, img_size, 0, NULL);
+                    if (alloc_ret < 0) alloc_ret = ftruncate(nfd, (off_t)img_size);
+                    close(nfd);
+                    uint8_t *kbuf = calloc(1, 0x100);
+                    if (alloc_ret >= 0 && kbuf) {
+                        int gen_ok = 0;
+                        int kfd = open("/dev/sbl_srv", O_RDWR);
+                        if (kfd >= 0) {
+                            if (ioctl(kfd, 0x40845303, kbuf) >= 0) gen_ok = 1;
+                            close(kfd);
+                        }
+                        if (!gen_ok) {
+                            memset(kbuf, 0, 0x100);
+                            kfd = open("/dev/pfsmgr", O_RDWR);
+                            if (kfd >= 0) {
+                                if (ioctl(kfd, 0x40845303, kbuf) >= 0) gen_ok = 1;
+                                close(kfd);
+                            }
+                        }
+                        uint8_t ckey[0x20] = {0};
+                        int dec_ok = 0;
+                        if (gen_ok) {
+                            memcpy(ps4_sealed_key, kbuf, 96);
+                            memset(kbuf, 0, 0x100);
+                            memcpy(kbuf, ps4_sealed_key, 96);
+                            int pfsmgr = open("/dev/pfsmgr", O_RDWR);
+                            if (pfsmgr >= 0) {
+                                if (ioctl(pfsmgr, 0xc0845302, kbuf) >= 0) {
+                                    memcpy(ckey, kbuf + 0x60, 0x20);
+                                    dec_ok = 1;
+                                }
+                                close(pfsmgr);
+                            }
+                        }
+                        free(kbuf);
+                        if (dec_ok && write_buf_file(tmp_out_bin, ps4_sealed_key, 96) == 0) {
+                            CreateOpt copt;
+                            memset(&copt, 0, sizeof(copt));
+                            sceFsInitCreatePfsSaveDataOpt(&copt);
+                            chives_apply_opt(&copt, &geom);
+                            if (sceFsCreatePfsSaveDataImage(&copt, tmp_out, 0, img_size, ckey) == 0 &&
+                                mount_by_path_at_checked(tmp_out, mnt_dir, 1, 1) == 0) {
+                                have_ps4_key = 1;
+                                mkdir(ss_dir, 0777);
+                                if (donor_ks_len > 0) {
+                                    snprintf(pfs_ks, sizeof(pfs_ks), "%s/keystone", ss_dir);
+                                    write_buf_file(pfs_ks, donor_ks, donor_ks_len);
+                                }
+                                if (install_sfo_file(pfs_sfo, donor_sfo, donor_sfo_len) == 0) prep_ok = 1;
+                                else force_abort_mount_path(mnt_dir);
+                            }
+                        }
+                    } else if (kbuf) {
+                        free(kbuf);
+                    }
+                }
+            } else {
+                if (copy_file(donor_path, tmp_out) < 0 ||
+                    copy_file(donor_bin_path, tmp_out_bin) < 0) {
+                    snprintf(err, err_sz, "Cannot clone PS4 donor image/.bin to scratch");
+                    break;
+                }
+                int bfd = open(tmp_out_bin, O_RDONLY);
+                if (bfd >= 0) {
+                    if (read(bfd, ps4_sealed_key, 96) == 96) have_ps4_key = 1;
+                    close(bfd);
+                }
+                chmod(tmp_out, 0755);
+                chmod(tmp_out_bin, 0755);
+                if (!have_ps4_key || mount_by_path_at_checked(tmp_out, mnt_dir, 1, 1) < 0) {
+                    snprintf(err, err_sz, "Failed to mount cloned PS4 image");
+                    break;
+                }
+                if (clear_mount_payload(mnt_dir) == 0 &&
+                    install_sfo_file(pfs_sfo, donor_sfo, donor_sfo_len) == 0) {
+                    prep_ok = 1;
+                } else {
+                    force_abort_mount_path(mnt_dir);
+                    snprintf(err, err_sz, "Failed preparing cloned PS4 slot metadata");
+                }
+            }
+        } else if (attempt == 0) {
             int nfd = open(tmp_out, O_CREAT | O_TRUNC | O_RDWR, 0777);
             if (nfd >= 0) {
                 int alloc_ret = sceFsUfsAllocateSaveData(nfd, img_size, 0x80, NULL);
@@ -2619,18 +2705,18 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
                 snprintf(err, err_sz, "Failed preparing cloned slot metadata");
             }
         }
-        if (!prep_ok) { unlink(tmp_out); continue; }
+        if (!prep_ok) { unlink(tmp_out); unlink(tmp_out_bin); continue; }
 
         sfo_patch_utf8(pfs_sfo, "SAVEDATA_DIRECTORY", new_dir);
         sfo_patch_utf8(pfs_sfo, "SUBTITLE", sub_buf);
         sfo_patch_utf8(pfs_sfo, "DETAIL", det_buf);
-        patch_import_sfo_owner(pfs_sfo, donor_si.account_id, donor_uid_hex, uid, 0, &local_aid);
-        cache_params_hmac(pfs_sfo);
+        patch_import_sfo_owner(pfs_sfo, donor_si.account_id, donor_uid_hex, uid, is_ps4, &local_aid);
+        if (!is_ps4) cache_params_hmac(pfs_sfo);
 
-        if (zip_icon && zip_icon_len > 0) {
-            write_buf_file(tmp_icon, zip_icon, zip_icon_len);
+        if (opt_icon && opt_icon_len > 0) {
+            write_buf_file(tmp_icon, opt_icon, opt_icon_len);
             snprintf(pfs_icon, sizeof(pfs_icon), "%s/icon0.png", ss_dir);
-            write_buf_file(pfs_icon, zip_icon, zip_icon_len);
+            write_buf_file(pfs_icon, opt_icon, opt_icon_len);
             have_donor_icon = 1;
         } else if (have_donor_icon) {
             snprintf(pfs_icon, sizeof(pfs_icon), "%s/icon0.png", ss_dir);
@@ -2638,12 +2724,13 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
         }
 
         injected = 0;
-        if (savehub_inject_zip_buf(mnt_dir, zip_data, zip_len, 1, donor_is_asav, mapped_name,
-                                   &injected, err, err_sz) < 0 || injected == 0) {
-            if (!err[0]) snprintf(err, err_sz, "ZIP contained no writable payload files");
+        if (writer_cb(mnt_dir, donor_is_asav, new_dir, writer_ctx, &injected, err, err_sz) < 0 ||
+            injected == 0) {
+            if (!err[0]) snprintf(err, err_sz, "Save payload contained no writable files");
             force_abort_mount_path(mnt_dir);
             unlink(tmp_out);
-            break; /* ZIP problem affects both attempts equally */
+            unlink(tmp_out_bin);
+            break;
         }
 
         memset(&final_si, 0, sizeof(final_si));
@@ -2661,28 +2748,31 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
         if (final_sfo_len <= 0 || unmount_save() < 0) {
             force_abort_mount_path(mnt_dir);
             unlink(tmp_out);
+            unlink(tmp_out_bin);
             snprintf(err, err_sz, "Unmount/sync failed during new-slot build (attempt %d)", attempt);
             continue;
         }
-        if (finalize_ps5_sfo(tmp_out, final_sfo, (uint32_t)final_sfo_len, is_fresh) < 0) {
+        if (!is_ps4 && finalize_ps5_sfo(tmp_out, final_sfo, (uint32_t)final_sfo_len, is_fresh) < 0) {
             unlink(tmp_out);
             snprintf(err, err_sz, "PS5PARAM finalization failed: %s",
                      ps5param_error()[0] ? ps5param_error() : "unknown error");
             continue;
         }
-        savehub_trace(20, "new_slot: image built via %s (fresh=%d, files=%d)",
-                      attempt == 0 ? "fresh_ppr" : "cow_clone", is_fresh, injected);
+        unlink(tmp_out_bin);
+        savehub_trace(20, "new_slot: image built (%s, %s, fresh=%d, files=%d)",
+                      is_ps4 ? "PS4" : "PS5",
+                      attempt == 0 ? "native_create" : "clone_fallback", is_fresh, injected);
         built_ok = 1;
     }
 
-    if (zip_icon) { free(zip_icon); zip_icon = NULL; }
     if (!built_ok) {
         unlink(tmp_out);
+        unlink(tmp_out_bin);
         unlink(tmp_icon);
         return -1;
     }
 
-    if (slot_exists_for_title(donor_uid_hex, donor_tid, new_dir)) {
+    if (slot_exists_for_title(donor_uid_hex, donor_tid, new_dir, is_ps4)) {
         unlink(tmp_out);
         unlink(tmp_icon);
         snprintf(err, err_sz, "Race detected: slot '%s' appeared during build", new_dir);
@@ -2690,7 +2780,8 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
     }
 
     char sd_dir[MAX_PATH_LEN], sd_dst[MAX_PATH_LEN], sd_tmp[MAX_PATH_LEN];
-    snprintf(sd_dir, sizeof(sd_dir), "/user/home/%s/savedata_prospero/%s", donor_uid_hex, donor_tid);
+    snprintf(sd_dir, sizeof(sd_dir), "/user/home/%s/%s/%s", donor_uid_hex,
+             is_ps4 ? "savedata" : "savedata_prospero", donor_tid);
     snprintf(sd_dst, sizeof(sd_dst), "%s/sdimg_%s", sd_dir, new_dir);
     snprintf(sd_tmp, sizeof(sd_tmp), "%s/sdimg_%s.tmp", sd_dir, new_dir);
     recursive_mkdir(sd_dir);
@@ -2714,7 +2805,22 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
         return -1;
     }
 
-    if (have_donor_icon) {
+    if (is_ps4 && have_ps4_key) {
+        char bin_tmp[MAX_PATH_LEN], bin_dst[MAX_PATH_LEN];
+        snprintf(bin_tmp, sizeof(bin_tmp), "%s/%s.bin.tmp", sd_dir, new_dir);
+        snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", sd_dir, new_dir);
+        if (write_buf_file(bin_tmp, ps4_sealed_key, 96) < 0 ||
+            chmod(bin_tmp, 0644) < 0 ||
+            rename(bin_tmp, bin_dst) < 0) {
+            unlink(bin_tmp);
+            unlink(sd_dst);
+            unlink(tmp_icon);
+            snprintf(err, err_sz, "Failed writing PS4 .bin companion sealed key");
+            return -1;
+        }
+    }
+
+    if (!is_ps4 && have_donor_icon) {
         char icon_dir[MAX_PATH_LEN], icon_dst[MAX_PATH_LEN];
         snprintf(icon_dir, sizeof(icon_dir), "/user/home/%s/savedata_prospero_meta/user/%s",
                  donor_uid_hex, donor_tid);
@@ -2725,7 +2831,8 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
     unlink(tmp_icon);
 
     char db_dir[MAX_PATH_LEN], db_path[MAX_PATH_LEN];
-    snprintf(db_dir, sizeof(db_dir), "/system_data/savedata_prospero/%s/db/user", donor_uid_hex);
+    snprintf(db_dir, sizeof(db_dir), "/system_data/%s/%s/db/user",
+             is_ps4 ? "savedata" : "savedata_prospero", donor_uid_hex);
     snprintf(db_path, sizeof(db_path), "%s/savedata.db", db_dir);
     recursive_mkdir(db_dir);
     sqlite3 *db = NULL;
@@ -2806,10 +2913,461 @@ int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, 
     }
 
     scan_saves();
-    savehub_trace(20, "new_slot: created %s/%s (%d files, asav=%d, aid=%016llx)",
-                  donor_tid, new_dir, injected, donor_is_asav, (unsigned long long)local_aid);
+    savehub_trace(20, "new_slot: created %s/%s (%d files, aid=%016llx)",
+                  donor_tid, new_dir, injected, (unsigned long long)local_aid);
     if (out_dir && out_dir_sz) snprintf(out_dir, out_dir_sz, "%s", new_dir);
     if (out_files) *out_files = injected;
+    return 0;
+}
+
+typedef struct {
+    const uint8_t *zip_data;
+    size_t zip_len;
+    const char *zip_payload;
+} zip_slot_writer_ctx_t;
+
+static int zip_slot_writer_cb(const char *mnt_dir, int donor_is_asav,
+                              const char *new_dir, void *ctx,
+                              int *injected_count, char *err, size_t err_sz) {
+    zip_slot_writer_ctx_t *zc = (zip_slot_writer_ctx_t *)ctx;
+    const char *mapped_name = NULL;
+    char mapped_buf[128] = {0};
+    if (donor_is_asav) {
+        if (strncmp(new_dir, "SAVEDATA", 8) == 0 && new_dir[8]) {
+            snprintf(mapped_buf, sizeof(mapped_buf), "%s", new_dir + 8);
+        } else {
+            snprintf(mapped_buf, sizeof(mapped_buf), "%s",
+                     (zc->zip_payload && zc->zip_payload[0]) ? zc->zip_payload : new_dir);
+        }
+        mapped_name = mapped_buf;
+    }
+    return savehub_inject_zip_buf(mnt_dir, zc->zip_data, zc->zip_len, 1,
+                                  donor_is_asav, mapped_name, injected_count, err, err_sz);
+}
+
+int savehub_create_new_slot_and_install(int donor_idx, const uint8_t *zip_data, size_t zip_len,
+                                        int entry_id, const char *custom_dir,
+                                        char *out_dir, size_t out_dir_sz,
+                                        int *out_files, char *err, size_t err_sz) {
+    if (!zip_data || zip_len < 22) {
+        snprintf(err, err_sz, "Empty ZIP buffer");
+        return -1;
+    }
+    char zip_dir_hint[256] = {0}, zip_payload[256] = {0};
+    uint8_t *zip_sfo = NULL, *zip_icon = NULL;
+    size_t zip_sfo_len = 0, zip_icon_len = 0;
+    savehub_inspect_zip_metadata(zip_data, zip_len,
+                                 zip_dir_hint, sizeof(zip_dir_hint),
+                                 zip_payload, sizeof(zip_payload),
+                                 &zip_sfo, &zip_sfo_len,
+                                 &zip_icon, &zip_icon_len);
+
+    sfo_info_t zip_si;
+    memset(&zip_si, 0, sizeof(zip_si));
+    int has_zip_sfo = (zip_sfo && zip_sfo_len >= 20 &&
+                       parse_sfo_mem(zip_sfo, zip_sfo_len, &zip_si) == 0);
+    if (zip_sfo) { free(zip_sfo); zip_sfo = NULL; }
+
+    char sub_buf[128] = {0};
+    if (has_zip_sfo && zip_si.sub_title[0]) {
+        snprintf(sub_buf, sizeof(sub_buf), "%s", zip_si.sub_title);
+    } else if (entry_id > 0) {
+        snprintf(sub_buf, sizeof(sub_buf), "Garlic Save #%d", entry_id);
+    }
+    const char *det = (has_zip_sfo && zip_si.detail[0]) ? zip_si.detail : NULL;
+    const char *hint = (has_zip_sfo && zip_si.dir_name[0]) ? zip_si.dir_name : zip_dir_hint;
+
+    zip_slot_writer_ctx_t zc = { zip_data, zip_len, zip_payload };
+    int rc = savehub_create_new_slot_with_writer(donor_idx, hint,
+                                                 sub_buf[0] ? sub_buf : NULL, det,
+                                                 custom_dir, zip_icon, zip_icon_len,
+                                                 zip_slot_writer_cb, &zc,
+                                                 out_dir, out_dir_sz, out_files, err, err_sz);
+    if (zip_icon) free(zip_icon);
+    return rc;
+}
+
+static void collect_donor_files_rec(const char *mnt_root, const char *rel_prefix,
+                                    pc_donor_slot_t *slot, int depth) {
+    if (depth > 5 || slot->file_count >= PC_CONV_MAX_FILES) return;
+    char dir[MAX_PATH_LEN];
+    if (rel_prefix[0]) snprintf(dir, sizeof(dir), "%s/%s", mnt_root, rel_prefix);
+    else snprintf(dir, sizeof(dir), "%s", mnt_root);
+
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) && slot->file_count < PC_CONV_MAX_FILES) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (!rel_prefix[0] && strcmp(ent->d_name, "sce_sys") == 0) continue;
+        char rel[256], full[MAX_PATH_LEN];
+        if (rel_prefix[0]) snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, ent->d_name);
+        else snprintf(rel, sizeof(rel), "%s", ent->d_name);
+        snprintf(full, sizeof(full), "%s/%s", mnt_root, rel);
+
+        struct stat st;
+        if (stat(full, &st) < 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            collect_donor_files_rec(mnt_root, rel, slot, depth + 1);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        pc_donor_file_t *df = &slot->files[slot->file_count++];
+        memset(df, 0, sizeof(*df));
+        snprintf(df->rel, sizeof(df->rel), "%s", rel);
+        df->size = (uint64_t)st.st_size;
+        slot->total_payload_bytes += df->size;
+        int fd = open(full, O_RDONLY);
+        if (fd >= 0) {
+            ssize_t r = read(fd, df->head, sizeof(df->head));
+            df->head_len = r > 0 ? (size_t)r : 0;
+            close(fd);
+        }
+    }
+    closedir(d);
+}
+
+int savehub_probe_title_donors_locked(const char *title_id,
+                                      pc_donor_slot_t *donors, int max_donors,
+                                      int *out_count, char *err, size_t err_sz) {
+    if (out_count) *out_count = 0;
+    if (err && err_sz) err[0] = 0;
+    if (!title_id || !title_id[0] || !donors || max_donors <= 0) {
+        if (err) snprintf(err, err_sz, "Invalid donor probe arguments");
+        return -1;
+    }
+
+    if (g_mounted && unmount_save() < 0) {
+        if (err) snprintf(err, err_sz, "Failed closing active save mount");
+        return -1;
+    }
+    scan_saves();
+
+    mkdir("/data/save_files", 0777);
+    const char *mnt_dir = "/data/mount_sd";
+    int cnt = 0;
+
+    for (int i = 0; i < g_save_count && cnt < max_donors; i++) {
+        save_entry_t *s = &g_saves[i];
+        if (strcmp(s->title_id, title_id) != 0 || s->is_usb || s->is_backup) continue;
+
+        pc_donor_slot_t *ds = &donors[cnt];
+        memset(ds, 0, sizeof(*ds));
+        ds->slot_idx = i;
+        snprintf(ds->title_id, sizeof(ds->title_id), "%s", s->title_id);
+        save_entry_slot_dir(s, ds->dir_name, sizeof(ds->dir_name));
+        ds->is_ps4 = s->is_ps4;
+
+        char tmp_img[MAX_PATH_LEN], tmp_bin[MAX_PATH_LEN];
+        snprintf(tmp_img, sizeof(tmp_img), "/data/save_files/_pc_probe_%s", s->dir_name);
+        tmp_bin[0] = 0;
+        unlink(tmp_img);
+        if (copy_file(s->path, tmp_img) < 0) continue;
+        chmod(tmp_img, 0755);
+
+        if (s->is_ps4) {
+            const char *bn = strrchr(s->path, '/');
+            bn = bn ? bn + 1 : s->path;
+            if (strncmp(bn, "sdimg_", 6) == 0) {
+                char sdir[MAX_PATH_LEN], src_bin[MAX_PATH_LEN];
+                snprintf(sdir, sizeof(sdir), "%s", s->path);
+                char *sl = strrchr(sdir, '/');
+                if (sl) *(sl + 1) = 0;
+                snprintf(src_bin, sizeof(src_bin), "%s%s.bin", sdir, bn + 6);
+                snprintf(tmp_bin, sizeof(tmp_bin), "/data/save_files/_pc_probe_%s.bin", s->dir_name);
+                if (copy_file(src_bin, tmp_bin) < 0) {
+                    unlink(tmp_img);
+                    continue;
+                }
+                chmod(tmp_bin, 0755);
+                /* mount_by_path_at_checked expects <basename>.bin matching image without sdimg_ */
+                char renamed_img[MAX_PATH_LEN], renamed_bin[MAX_PATH_LEN];
+                snprintf(renamed_img, sizeof(renamed_img), "/data/save_files/sdimg_pcprobe");
+                snprintf(renamed_bin, sizeof(renamed_bin), "/data/save_files/pcprobe.bin");
+                unlink(renamed_img); unlink(renamed_bin);
+                rename(tmp_img, renamed_img);
+                rename(tmp_bin, renamed_bin);
+                snprintf(tmp_img, sizeof(tmp_img), "%s", renamed_img);
+                snprintf(tmp_bin, sizeof(tmp_bin), "%s", renamed_bin);
+            }
+        }
+        {
+            chives_geometry_t geom;
+            memset(&geom, 0, sizeof(geom));
+            if (chives_read_image(s->path, &geom) == 0 && geom.block_count > 0) {
+                ds->usable_bytes = (geom.block_count * (uint64_t)geom.block_size_bytes * 9ULL) / 10ULL;
+            }
+        }
+
+        if (mount_by_path_at_checked(tmp_img, mnt_dir, 1, 1) == 0) {
+            struct statvfs sv;
+            if (statvfs(mnt_dir, &sv) == 0 && sv.f_blocks > 0 && sv.f_frsize > 0) {
+                ds->usable_bytes = (uint64_t)sv.f_blocks * (uint64_t)sv.f_frsize;
+            }
+            collect_donor_files_rec(mnt_dir, "", ds, 0);
+            if (unmount_save() < 0) force_abort_mount_path(mnt_dir);
+        } else {
+            struct stat st;
+            if (stat(s->path, &st) == 0 && st.st_size > 0 && ds->usable_bytes == 0) {
+                ds->usable_bytes = ((uint64_t)st.st_size * 9ULL) / 10ULL;
+            }
+        }
+        unlink(tmp_img);
+        if (tmp_bin[0]) unlink(tmp_bin);
+        cnt++;
+    }
+
+    if (out_count) *out_count = cnt;
+    savehub_trace(20, "pc_probe: title=%s probed %d donor slot(s)", title_id, cnt);
+    return 0;
+}
+
+int savehub_probe_title_donors(const char *title_id,
+                               pc_donor_slot_t *donors, int max_donors,
+                               int *out_count, char *err, size_t err_sz) {
+    pthread_mutex_lock(&g_mtx);
+    int rc = savehub_probe_title_donors_locked(title_id, donors, max_donors, out_count, err, err_sz);
+    pthread_mutex_unlock(&g_mtx);
+    return rc;
+}
+
+typedef struct {
+    const char *pack_files_dir;
+    const pc_analysis_t *plan;
+} conv_slot_writer_ctx_t;
+
+static int converted_slot_writer_cb(const char *mnt_dir, int donor_is_asav,
+                                    const char *new_dir, void *ctx,
+                                    int *injected_count, char *err, size_t err_sz) {
+    (void)donor_is_asav;
+    (void)new_dir;
+    conv_slot_writer_ctx_t *cc = (conv_slot_writer_ctx_t *)ctx;
+    int written = 0;
+
+    for (int i = 0; i < cc->plan->map_count; i++) {
+        const pc_file_mapping_t *m = &cc->plan->maps[i];
+        if (!chives_path_safe(m->dst_rel) || !chives_path_safe(m->src_rel)) continue;
+
+        char src_p[MAX_PATH_LEN], dst_p[MAX_PATH_LEN];
+        if (snprintf(src_p, sizeof(src_p), "%s/%s", cc->pack_files_dir, m->src_rel) >= (int)sizeof(src_p) ||
+            snprintf(dst_p, sizeof(dst_p), "%s/%s", mnt_dir, m->dst_rel) >= (int)sizeof(dst_p)) {
+            continue;
+        }
+
+        int sfd = open(src_p, O_RDONLY);
+        if (sfd < 0) {
+            snprintf(err, err_sz, "Missing unpacked PC file: %.120s", m->src_rel);
+            return -1;
+        }
+        struct stat sst;
+        if (fstat(sfd, &sst) < 0 || sst.st_size <= 0 || sst.st_size > 128 * 1024 * 1024) {
+            close(sfd);
+            snprintf(err, err_sz, "Invalid PC file size: %.120s", m->src_rel);
+            return -1;
+        }
+        size_t in_len = (size_t)sst.st_size;
+        uint8_t *in_buf = malloc(in_len);
+        if (!in_buf) {
+            close(sfd);
+            snprintf(err, err_sz, "Out of memory converting PC file");
+            return -1;
+        }
+        size_t off = 0;
+        while (off < in_len) {
+            ssize_t r = read(sfd, in_buf + off, in_len - off);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            off += (size_t)r;
+        }
+        close(sfd);
+        if (off != in_len) {
+            free(in_buf);
+            snprintf(err, err_sz, "Short read on %.120s", m->src_rel);
+            return -1;
+        }
+
+        uint8_t *out_buf = NULL;
+        size_t out_len = 0;
+        int tr = pc_transform_save(in_buf, in_len, m->preset, m->strip_bytes, 0, NULL, 0, 0, &out_buf, &out_len);
+        free(in_buf);
+        if (tr < 0 || !out_buf) {
+            snprintf(err, err_sz, "Transform failed on %.120s", m->src_rel);
+            return -1;
+        }
+
+        /* Create parent dirs inside PFS mount if dst_rel contains '/' */
+        char parent[MAX_PATH_LEN];
+        snprintf(parent, sizeof(parent), "%s", dst_p);
+        char *sl = strrchr(parent, '/');
+        if (sl) { *sl = 0; recursive_mkdir(parent); }
+
+        int dfd = open(dst_p, O_WRONLY | O_CREAT | O_TRUNC, 0777);
+        if (dfd < 0) {
+            free(out_buf);
+            snprintf(err, err_sz, "Cannot write PFS target %.120s (errno=%d)", m->dst_rel, errno);
+            return -1;
+        }
+        size_t woff = 0;
+        while (woff < out_len) {
+            ssize_t w = write(dfd, out_buf + woff, out_len - woff);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                close(dfd); free(out_buf);
+                snprintf(err, err_sz, "Write failed on %.120s (disk/PFS full? errno=%d)", m->dst_rel, errno);
+                return -1;
+            }
+            woff += (size_t)w;
+        }
+        fsync(dfd);
+        close(dfd);
+        chmod(dst_p, 0777);
+        free(out_buf);
+        written++;
+    }
+    *injected_count = written;
+    return written > 0 ? 0 : -1;
+}
+
+int savehub_install_converted_slot_locked(int donor_idx,
+                                          const char *pack_files_dir,
+                                          const pc_analysis_t *plan,
+                                          const char *sub_title,
+                                          const char *custom_dir,
+                                          char *out_dir, size_t out_dir_sz,
+                                          int *out_files, char *err, size_t err_sz) {
+    if (!pack_files_dir || !plan || plan->map_count <= 0) {
+        snprintf(err, err_sz, "No converted file mappings to install");
+        return -1;
+    }
+    conv_slot_writer_ctx_t cc = { pack_files_dir, plan };
+    char hint[128] = {0};
+    if (plan->donor_dir[0]) snprintf(hint, sizeof(hint), "%s", plan->donor_dir);
+    return savehub_create_new_slot_with_writer(donor_idx, hint[0] ? hint : NULL,
+                                               sub_title,
+                                               g_saves[donor_idx].is_ps4 ? "PC -> PS4 SaveHub Converted"
+                                                                         : "PC -> PS5 SaveHub Converted",
+                                               custom_dir, NULL, 0,
+                                               converted_slot_writer_cb, &cc,
+                                               out_dir, out_dir_sz, out_files, err, err_sz);
+}
+
+int savehub_overwrite_converted_slot_locked(int donor_idx,
+                                            const char *pack_files_dir,
+                                            const pc_analysis_t *plan,
+                                            char *out_slot_dir, size_t out_dir_sz,
+                                            int *out_files, char *err, size_t err_sz) {
+    if (out_slot_dir && out_dir_sz) out_slot_dir[0] = 0;
+    if (out_files) *out_files = 0;
+    if (err && err_sz) err[0] = 0;
+    if (donor_idx < 0 || donor_idx >= g_save_count || !pack_files_dir || !plan || plan->map_count <= 0) {
+        snprintf(err, err_sz, "Invalid donor index or conversion plan");
+        return -1;
+    }
+
+    char slot_dir[256] = {0};
+    save_entry_slot_dir(&g_saves[donor_idx], slot_dir, sizeof(slot_dir));
+    int is_asav = 0;
+    if (g_mounted && unmount_save() < 0) {
+        snprintf(err, err_sz, "Could not close active save mount");
+        return -1;
+    }
+    if (mount_save(donor_idx) < 0) {
+        snprintf(err, err_sz, "Failed mounting active save slot");
+        return -1;
+    }
+    if (clear_mount_payload(g_mount_point) < 0) {
+        savehub_abort_mount_discard();
+        snprintf(err, err_sz, "Failed clearing old payload in target slot");
+        return -1;
+    }
+
+    conv_slot_writer_ctx_t cc = { pack_files_dir, plan };
+    int written = 0;
+    if (converted_slot_writer_cb(g_mount_point, is_asav, slot_dir, &cc, &written, err, err_sz) < 0 ||
+        written == 0) {
+        if (!err[0]) snprintf(err, err_sz, "No converted files were written");
+        savehub_abort_mount_discard();
+        return -1;
+    }
+    sync();
+    if (unmount_save() < 0) {
+        snprintf(err, err_sz, "Failed committing modified save slot");
+        return -1;
+    }
+    scan_saves();
+    savehub_trace(20, "pc_overwrite: applied %d files to %s", written, slot_dir);
+    if (out_slot_dir && out_dir_sz) snprintf(out_slot_dir, out_dir_sz, "%s", slot_dir);
+    if (out_files) *out_files = written;
+    return 0;
+}
+
+int savehub_delete_slot_locked(int idx, char *out_snap_id, size_t snap_sz,
+                               char *err, size_t err_sz) {
+    if (out_snap_id && snap_sz) out_snap_id[0] = 0;
+    if (err && err_sz) err[0] = 0;
+    if (idx < 0 || idx >= g_save_count) {
+        snprintf(err, err_sz, "Invalid save index");
+        return -1;
+    }
+    save_entry_t target = g_saves[idx];
+    if (target.is_usb) {
+        snprintf(err, err_sz, "Refusing to delete USB save files");
+        return -1;
+    }
+    if (g_mounted && unmount_save() < 0) {
+        snprintf(err, err_sz, "Close active mount before deleting");
+        return -1;
+    }
+
+    char snap_id[384] = {0};
+    if (savehub_snapshot_slot_by_idx(idx, snap_id, sizeof(snap_id), err, err_sz) < 0) {
+        return -1;
+    }
+    if (out_snap_id && snap_sz) snprintf(out_snap_id, snap_sz, "%s", snap_id);
+
+    char slot_dir[256] = {0};
+    save_entry_slot_dir(&target, slot_dir, sizeof(slot_dir));
+    if (unlink(target.path) < 0) {
+        snprintf(err, err_sz, "Failed deleting save image (errno=%d)", errno);
+        return -1;
+    }
+
+    if (target.is_ps4) {
+        char sdir[MAX_PATH_LEN], bin_p[MAX_PATH_LEN];
+        snprintf(sdir, sizeof(sdir), "%s", target.path);
+        char *sl = strrchr(sdir, '/');
+        if (sl) {
+            *(sl + 1) = 0;
+            snprintf(bin_p, sizeof(bin_p), "%s%s.bin", sdir, slot_dir);
+            unlink(bin_p);
+        }
+    } else if (target.user_id[0]) {
+        char icon_p[MAX_PATH_LEN];
+        snprintf(icon_p, sizeof(icon_p), "/user/home/%s/savedata_prospero_meta/user/%s/%s_icon0.png",
+                 target.user_id, target.title_id, slot_dir);
+        unlink(icon_p);
+    }
+
+    if (target.user_id[0]) {
+        char db_p[MAX_PATH_LEN];
+        snprintf(db_p, sizeof(db_p), "/system_data/%s/%s/db/user/savedata.db",
+                 target.is_ps4 ? "savedata" : "savedata_prospero", target.user_id);
+        sqlite3 *db = NULL;
+        if (sqlite3_open(db_p, &db) == SQLITE_OK) {
+            sqlite3_stmt *stmt = NULL;
+            if (sqlite3_prepare_v2(db, "DELETE FROM savedata WHERE title_id=? AND dir_name=?",
+                                   -1, &stmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(stmt, 1, target.title_id, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 2, slot_dir, -1, SQLITE_TRANSIENT);
+                sqlite3_step(stmt);
+                sqlite3_finalize(stmt);
+            }
+            sqlite3_close(db);
+        }
+    }
+
+    scan_saves();
+    savehub_trace(20, "delete_slot: removed %s/%s (backup=%s)", target.title_id, slot_dir, snap_id);
     return 0;
 }
 
@@ -4842,6 +5400,8 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
      g_auto_state.lnc_available = 1;
      g_auto_state.fallback_mode = 0;
      pthread_mutex_unlock(&g_auto_mtx);
+     /* Let payload launcher & initial WebBrowser handoff settle before polling SystemService. */
+     if (garlic_lifecycle_pause(1)) return NULL;
 
      while (!garlic_lifecycle_stopping()) {
          if (g_resume_pending) {
@@ -11036,7 +11596,26 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
 
  /* CMP polling-safe lifecycle handover: CMP/lifecycle.c. */
 
-/* ── Main ───────────────────────────────────────────────────────── */
+ static int is_path_mounted(const char *path) {
+     struct statfs dfs, pfs;
+     if (statfs("/data", &dfs) != 0 || statfs(path, &pfs) != 0) return 0;
+     return memcmp(&dfs.f_fsid, &pfs.f_fsid, sizeof(dfs.f_fsid)) != 0 ||
+            strcmp(pfs.f_mntonname, path) == 0;
+ }
+
+ static void *delayed_browser_launch(void *arg) {
+     (void)arg;
+     /* Give Payload Manager / elfldr and our select() loop a brief settle window. */
+     usleep(350000);
+     if (!garlic_lifecycle_stopping()) {
+         int br = savehub_launch_browser(PORT);
+         if (br != 0)
+             logprintf("[SaveHub] Browser launch returned 0x%x\n", br);
+     }
+     return NULL;
+ }
+
+ /* ── Main ───────────────────────────────────────────────────────── */
  int main(int argc, char **argv) {
      int open_browser = 1;
      for (int i = 1; i < argc; i++) {
@@ -11079,17 +11658,20 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          printf("[GarlicMgr] PprCreate: %s\n", g_pprCreate ? "available" : "not found");
      }
 
-     /* Force unmount any stale mounts from previous runs */
-     struct stat st0;
-     if (stat("/data/mount_sd", &st0) == 0) {
-         UmountOpt u0; memset(&u0, 0, sizeof(u0));
-         sceFsInitUmountSaveDataOpt(&u0);
-         sceFsUmountSaveData(&u0, "/data/mount_sd", 0, 0);
-     }
-     if (stat("/data/mount_owner", &st0) == 0) {
-         UmountOpt u0; memset(&u0, 0, sizeof(u0));
-         sceFsInitUmountSaveDataOpt(&u0);
-         sceFsUmountSaveData(&u0, "/data/mount_owner", 0, 0);
+     /* Force unmount only paths that actually have a stale filesystem mounted */
+     static const char *stale_mounts[] = {"/data/mount_sd", "/data/mount_owner", "/data/mount_sd_diag"};
+     for (size_t mi = 0; mi < sizeof(stale_mounts) / sizeof(stale_mounts[0]); mi++) {
+         struct stat st0;
+         if (stat(stale_mounts[mi], &st0) == 0 && is_path_mounted(stale_mounts[mi])) {
+             uint8_t caps[16];
+             kernel_get_ucred_caps(getpid(), caps);
+             caps[7] |= 0x40;
+             kernel_set_ucred_caps(getpid(), caps);
+             setuid(0);
+             UmountOpt u0; memset(&u0, 0, sizeof(u0));
+             sceFsInitUmountSaveDataOpt(&u0);
+             sceFsUmountSaveData(&u0, stale_mounts[mi], 0, 0);
+         }
      }
 
      /* Get OpenPsId for PARAMS HMAC */
@@ -11106,9 +11688,20 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          printf("[SaveHub] sceNetInit OK\n");
      else
          printf("[SaveHub] sceNetInit failed; outbound transfers may not work\n");
+     savehub_install_media_shortcut(0);
      notify("Garlic SaveHub: port %d", PORT);
      start_auto_watcher();
-     if (open_browser) savehub_launch_browser(PORT);
+     if (open_browser) {
+         pthread_t btid;
+         pthread_attr_t battr;
+         pthread_attr_init(&battr);
+         pthread_attr_setstacksize(&battr, 512 * 1024);
+         if (pthread_create(&btid, &battr, delayed_browser_launch, NULL) == 0)
+             pthread_detach(btid);
+         else
+             savehub_launch_browser(PORT);
+         pthread_attr_destroy(&battr);
+     }
 
      printf("Listening on port %d\n", PORT);
 

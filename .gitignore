@@ -7,6 +7,7 @@
 *.zip
 third_party/bearssl/build/
 src/ui.h
+src/icon0.h
 dist/homebrew/GarlicSaveHub/eboot.elf
 .DS_Store
 Thumbs.db

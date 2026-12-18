@@ -1,7 +1,7 @@
 {
   "title": "Garlic SaveHub",
   "title_id": "SAVEHUB01",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "Garlic SaveHub",
-  "description": "Standalone on-PS5 save downloader (GarlicSaves, Apollo, URLs, exFAT USB) and PC-to-PS5 Save Lab for FW 13.60 Relapse."
+  "description": "100% standalone PS5 & PS4 on-console save library, 8,000+ PC save downloader, and auto-converter for FW 13.60 Relapse."
 }

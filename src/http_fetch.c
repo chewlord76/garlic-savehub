@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,18 +39,24 @@ static void savehub_trace(int delay_ms, const char *fmt, ...) {
 }
 #endif
 
+static pthread_mutex_t g_http_init_mtx = PTHREAD_MUTEX_INITIALIZER;
+
 int savehub_http_init(char *err, size_t err_sz) {
+    pthread_mutex_lock(&g_http_init_mtx);
     if (!g_net_ready) {
         if (sceNetInit() < 0) {
+            pthread_mutex_unlock(&g_http_init_mtx);
             snprintf(err, err_sz, "sceNetInit failed");
             return -1;
         }
         if (sceNetPoolCreate("garlic_net", 128 * 1024, 0) < 0) {
+            pthread_mutex_unlock(&g_http_init_mtx);
             snprintf(err, err_sz, "sceNetPoolCreate failed");
             return -1;
         }
         g_net_ready = 1;
     }
+    pthread_mutex_unlock(&g_http_init_mtx);
     return 0;
 }
 
@@ -398,6 +405,10 @@ static int parse_url(const char *url, int *is_https, char *host, size_t hcap,
     if (!*host_end) snprintf(path, path_cap, "/");
     else if (*host_end == '?') snprintf(path, path_cap, "/%s", host_end);
     else snprintf(path, path_cap, "%s", host_end);
+    /* Strip RFC 9112 URL #fragment from HTTP request-target (Dropbox redirects end with #). */
+    char *frag = strchr(path, '#');
+    if (frag) *frag = 0;
+    if (!path[0]) snprintf(path, path_cap, "/");
     return 0;
 }
 
@@ -451,14 +462,16 @@ static int grow_append(uint8_t **buf, size_t *cap, size_t *used,
     return 0;
 }
 
-int savehub_http_request_ex(const char *method,
-                            const char *url,
-                            const char *extra_headers,
-                            const void *req_body,
-                            size_t req_body_len,
-                            size_t max_bytes,
-                            int use_garlic_cookies,
-                            savehub_http_resp_t *resp) {
+int savehub_http_request_prog(const char *method,
+                              const char *url,
+                              const char *extra_headers,
+                              const void *req_body,
+                              size_t req_body_len,
+                              size_t max_bytes,
+                              int use_garlic_cookies,
+                              savehub_http_progress_fn prog_cb,
+                              void *prog_ctx,
+                              savehub_http_resp_t *resp) {
     memset(resp, 0, sizeof(*resp));
     if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)) {
         snprintf(resp->error, sizeof(resp->error), "URL must start with http:// or https://");
@@ -468,16 +481,17 @@ int savehub_http_request_ex(const char *method,
     if (max_bytes == 0) max_bytes = 64u * 1024u * 1024u;
     if (savehub_http_init(resp->error, sizeof(resp->error)) < 0) return -1;
 
-    char cur_url[2048];
+    char cur_url[4096];
     snprintf(cur_url, sizeof(cur_url), "%s", url);
     char cur_method[16];
     snprintf(cur_method, sizeof(cur_method), "%s", method);
+    const char *cur_extra_headers = extra_headers;
     const void *cur_body = req_body;
     size_t cur_body_len = req_body_len;
 
-    for (int hop = 0; hop < 6; hop++) {
+    for (int hop = 0; hop < 8; hop++) {
         int is_https = 0;
-        char host[256], port[16], path[1536];
+        char host[256], port[16], path[3072];
         if (parse_url(cur_url, &is_https, host, sizeof(host), port, sizeof(port), path, sizeof(path)) < 0) {
             snprintf(resp->error, sizeof(resp->error), "Malformed URL");
             return -1;
@@ -493,7 +507,7 @@ int savehub_http_request_ex(const char *method,
         int pos = snprintf(req_hdr, sizeof(req_hdr),
                            "%s %s HTTP/1.1\r\n"
                            "Host: %s\r\n"
-                           "User-Agent: GarlicSaveHub/1.0 (PS5)\r\n"
+                           "User-Agent: GarlicSaveHub/2.0 (PS5)\r\n"
                            "Accept: */*\r\n"
                            "Accept-Encoding: identity\r\n"
                            "Connection: close\r\n",
@@ -507,12 +521,12 @@ int savehub_http_request_ex(const char *method,
                                 "Cookie: %s\r\n", saved_cookie);
             }
         }
-        if (extra_headers && extra_headers[0] &&
-            pos + (int)strlen(extra_headers) + 16 < (int)sizeof(req_hdr)) {
-            size_t elen = strlen(extra_headers);
-            memcpy(req_hdr + pos, extra_headers, elen);
+        if (cur_extra_headers && cur_extra_headers[0] &&
+            pos + (int)strlen(cur_extra_headers) + 16 < (int)sizeof(req_hdr)) {
+            size_t elen = strlen(cur_extra_headers);
+            memcpy(req_hdr + pos, cur_extra_headers, elen);
             pos += (int)elen;
-            if (elen < 2 || extra_headers[elen - 1] != '\n') {
+            if (elen < 2 || cur_extra_headers[elen - 1] != '\n') {
                 pos += snprintf(req_hdr + pos, sizeof(req_hdr) - (size_t)pos, "\r\n");
             }
         }
@@ -581,7 +595,7 @@ int savehub_http_request_ex(const char *method,
             extract_session_cookie((const char *)raw, hdr_end);
         }
 
-        char loc[1536] = {0};
+        char loc[3072] = {0};
         if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) &&
             find_header_ci((const char *)raw, hdr_end, "Location", loc, sizeof(loc)) != NULL && loc[0]) {
             free(raw);
@@ -597,6 +611,7 @@ int savehub_http_request_ex(const char *method,
             }
             if (status == 301 || status == 302 || status == 303) {
                 snprintf(cur_method, sizeof(cur_method), "GET");
+                cur_extra_headers = NULL;
                 cur_body = NULL;
                 cur_body_len = 0;
             }
@@ -698,6 +713,12 @@ int savehub_http_request_ex(const char *method,
                                      gr == -2 ? "Response exceeded byte limit" : "Out of memory");
                             return -1;
                         }
+                        if (prog_cb && prog_cb(body_used, content_len, prog_ctx) != 0) {
+                            free(acc); free(body); http_conn_close(&conn);
+                            savehub_http_free(resp);
+                            snprintf(resp->error, sizeof(resp->error), "Download cancelled");
+                            return -1;
+                        }
                         cursor += chunk_sz;
                         if (cursor + 2 <= acc_len && acc[cursor] == '\r' && acc[cursor + 1] == '\n') cursor += 2;
                         else if (cursor + 1 <= acc_len && acc[cursor] == '\n') cursor += 1;
@@ -740,13 +761,25 @@ int savehub_http_request_ex(const char *method,
                     snprintf(resp->error, sizeof(resp->error), "Response exceeded limit");
                     return -1;
                 }
+                if (prog_cb && prog_cb(body_used, content_len, prog_ctx) != 0) {
+                    free(raw); free(body); http_conn_close(&conn);
+                    savehub_http_free(resp);
+                    snprintf(resp->error, sizeof(resp->error), "Download cancelled");
+                    return -1;
+                }
             }
             free(raw);
             raw = NULL;
 
-            uint8_t tmp[32768];
+            uint8_t *tmp = malloc(32768);
+            if (!tmp) {
+                free(body); http_conn_close(&conn);
+                savehub_http_free(resp);
+                snprintf(resp->error, sizeof(resp->error), "Out of memory");
+                return -1;
+            }
             while (content_len < 0 || (int64_t)body_used < content_len) {
-                size_t want = sizeof(tmp);
+                size_t want = 32768;
                 if (content_len >= 0 && (size_t)content_len - body_used < want) {
                     want = (size_t)content_len - body_used;
                 }
@@ -754,7 +787,7 @@ int savehub_http_request_ex(const char *method,
                 int r = http_conn_read(&conn, tmp, want, &eof);
                 if (r < 0) {
                     if (content_len >= 0 && (int64_t)body_used == content_len) break;
-                    free(body); http_conn_close(&conn);
+                    free(tmp); free(body); http_conn_close(&conn);
                     savehub_http_free(resp);
                     snprintf(resp->error, sizeof(resp->error), "Failed reading HTTP body");
                     return -1;
@@ -762,13 +795,20 @@ int savehub_http_request_ex(const char *method,
                 if (r == 0 || eof) break;
                 int gr = grow_append(&body, &body_cap, &body_used, tmp, (size_t)r, max_bytes);
                 if (gr < 0) {
-                    free(body); http_conn_close(&conn);
+                    free(tmp); free(body); http_conn_close(&conn);
                     savehub_http_free(resp);
                     snprintf(resp->error, sizeof(resp->error),
                              gr == -2 ? "Response exceeded byte limit" : "Out of memory");
                     return -1;
                 }
+                if (prog_cb && prog_cb(body_used, content_len, prog_ctx) != 0) {
+                    free(tmp); free(body); http_conn_close(&conn);
+                    savehub_http_free(resp);
+                    snprintf(resp->error, sizeof(resp->error), "Download cancelled");
+                    return -1;
+                }
             }
+            free(tmp);
         }
 
         http_conn_close(&conn);
@@ -780,6 +820,18 @@ int savehub_http_request_ex(const char *method,
 
     snprintf(resp->error, sizeof(resp->error), "Too many HTTP redirects");
     return -1;
+}
+
+int savehub_http_request_ex(const char *method,
+                            const char *url,
+                            const char *extra_headers,
+                            const void *req_body,
+                            size_t req_body_len,
+                            size_t max_bytes,
+                            int use_garlic_cookies,
+                            savehub_http_resp_t *resp) {
+    return savehub_http_request_prog(method, url, extra_headers, req_body, req_body_len,
+                                     max_bytes, use_garlic_cookies, NULL, NULL, resp);
 }
 
 int savehub_http_request(const char *method,

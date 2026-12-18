@@ -1,12 +1,16 @@
 #include "savehub_ext.h"
 #include "http_fetch.h"
+#include "pc_catalog.h"
 #include "pc_convert.h"
 #include "json_escape.h"
+#include "icon0.h"
 #include "sqlite3.h"
 #include "miniz_tinfl.h"
 #include "CMP/accounts.h"
 #include "CMP/ps5param.h"
 #include "CMP/chives.h"
+
+#include <ps5/kernel.h>
 
 #include <ctype.h>
 #include <dirent.h>
@@ -26,6 +30,11 @@
 #define MAX_PATH_LEN 1024
 #define BUF_SIZE (512 * 1024)
 #define BACKUP_ROOT "/data/savehub/backups"
+#define GH_RELEASES_LATEST "https://github.com/chewlord76/garlic-savehub/releases/latest"
+#define GH_RELEASE_TAG_MARKER "/chewlord76/garlic-savehub/releases/tag/"
+#ifndef GARLIC_VERSION
+#define GARLIC_VERSION "2.0.0"
+#endif
 
 /* Symbols shared with main.c */
 typedef struct {
@@ -269,7 +278,7 @@ static int count_snapshots_in(const char *dir) {
 }
 
 /* Discard a mounted session WITHOUT copying g_local_copy back over the live save */
-static void abort_mount_discard(void) {
+void savehub_abort_mount_discard(void) {
     g_mounted_path[0] = 0;
     if (g_mounted) unmount_save();
     if (g_local_copy[0]) {
@@ -277,6 +286,7 @@ static void abort_mount_discard(void) {
         g_local_copy[0] = 0;
     }
 }
+static void abort_mount_discard(void) { savehub_abort_mount_discard(); }
 
 static pthread_mutex_t g_trace_mtx = PTHREAD_MUTEX_INITIALIZER;
 
@@ -422,6 +432,11 @@ static int create_snapshot_for_idx(int idx, char *snap_id_out, size_t snap_id_sz
     sync();
     logprintf("[SaveHub] Snapshot created: %s\n", snap_id);
     return 0;
+}
+
+int savehub_snapshot_slot_by_idx(int idx, char *snap_id_out, size_t snap_id_sz,
+                                 char *err, size_t err_sz) {
+    return create_snapshot_for_idx(idx, snap_id_out, snap_id_sz, err, err_sz);
 }
 
 static void collect_snapshot_json(const char *dir, char *out, size_t cap, int *pos, int *first) {
@@ -1175,10 +1190,374 @@ static void extract_between_class(const char *card, const char *card_end,
     html_strip_copy(gt, close, out, cap);
 }
 
+static void parse_semver_triple(const char *s, int v[3]) {
+    v[0] = v[1] = v[2] = 0;
+    if (!s) return;
+    while (*s == 'v' || *s == 'V' || *s == ' ') s++;
+    sscanf(s, "%d.%d.%d", &v[0], &v[1], &v[2]);
+}
+
+static int compare_semver(const char *a, const char *b) {
+    int va[3], vb[3];
+    parse_semver_triple(a, va);
+    parse_semver_triple(b, vb);
+    for (int i = 0; i < 3; i++) {
+        if (va[i] < vb[i]) return -1;
+        if (va[i] > vb[i]) return 1;
+    }
+    return 0;
+}
+
+static int detect_homebrew_eboot(char *out, size_t cap) {
+    if (access("/data/homebrew/GarlicSaveHub/eboot.elf", F_OK) == 0 ||
+        access("/data/homebrew/GarlicSaveHub", F_OK) == 0) {
+        snprintf(out, cap, "/data/homebrew/GarlicSaveHub/eboot.elf");
+        return 1;
+    }
+    for (int u = 0; u < 8; u++) {
+        char p[MAX_PATH_LEN], d[MAX_PATH_LEN];
+        snprintf(d, sizeof(d), "/mnt/usb%d/homebrew/GarlicSaveHub", u);
+        snprintf(p, sizeof(p), "%s/eboot.elf", d);
+        if (access(p, F_OK) == 0 || access(d, F_OK) == 0) {
+            snprintf(out, cap, "%s", p);
+            return 1;
+        }
+    }
+    out[0] = 0;
+    return 0;
+}
+
+static int is_trusted_github_url(const char *u) {
+    if (!u) return 0;
+    return strncmp(u, "https://github.com/chewlord76/garlic-savehub/", 45) == 0 ||
+           strncmp(u, "https://objects.githubusercontent.com/", 38) == 0 ||
+           strncmp(u, "https://release-assets.githubusercontent.com/", 45) == 0 ||
+           strncmp(u, "https://github-releases.githubusercontent.com/", 46) == 0;
+}
+
+static int write_file_atomic(const char *dst, const uint8_t *buf, size_t len) {
+    char dir[MAX_PATH_LEN], tmp[MAX_PATH_LEN];
+    snprintf(dir, sizeof(dir), "%s", dst);
+    char *sl = strrchr(dir, '/');
+    if (sl) { *sl = 0; recursive_mkdir(dir); }
+    snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { close(fd); unlink(tmp); return -1; }
+        off += (size_t)w;
+    }
+    fsync(fd);
+    close(fd);
+    chmod(tmp, 0755);
+    if (rename(tmp, dst) < 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static int fetch_latest_github_release(char *tag, size_t tag_cap,
+                                       char *rel_url, size_t rel_cap,
+                                       char *elf_url, size_t elf_cap,
+                                       char *err, size_t err_cap) {
+    tag[0] = 0; rel_url[0] = 0; elf_url[0] = 0;
+    if (err && err_cap) err[0] = 0;
+
+    savehub_http_resp_t resp;
+    if (savehub_http_request_ex("GET", GH_RELEASES_LATEST, NULL, NULL, 0,
+                                1024 * 1024, 0, &resp) < 0) {
+        if (err) snprintf(err, err_cap, "%s", resp.error[0] ? resp.error : "HTTP error");
+        savehub_http_free(&resp);
+        return -1;
+    }
+    if (resp.status_code != 200 || !resp.body || resp.body_len < 64) {
+        if (err) snprintf(err, err_cap, "GitHub returned HTTP %d", resp.status_code);
+        savehub_http_free(&resp);
+        return -1;
+    }
+
+    const char *m = strstr((const char *)resp.body, GH_RELEASE_TAG_MARKER);
+    if (!m) {
+        if (err) snprintf(err, err_cap, "No release tag marker found on GitHub");
+        savehub_http_free(&resp);
+        return -1;
+    }
+    m += strlen(GH_RELEASE_TAG_MARKER);
+    size_t ti = 0;
+    while (*m && *m != '"' && *m != '\'' && *m != '/' && *m != '?' && *m != '<' && !isspace((unsigned char)*m)) {
+        if (ti + 1 < tag_cap) tag[ti++] = *m;
+        m++;
+    }
+    tag[ti] = 0;
+    savehub_http_free(&resp);
+    if (!tag[0]) {
+        if (err) snprintf(err, err_cap, "Empty release tag on GitHub");
+        return -1;
+    }
+    snprintf(rel_url, rel_cap, "https://github.com/chewlord76/garlic-savehub/releases/tag/%s", tag);
+    snprintf(elf_url, elf_cap, "https://github.com/chewlord76/garlic-savehub/releases/download/%s/garlic-savehub.elf", tag);
+    return 0;
+}
+
+/* ── PS5 Media Tab Home Screen Shortcut (/user/app/GSHB00001) ─────── */
+#define SHORTCUT_TITLE_ID "GSHB00001"
+static const char SHORTCUT_PARAM_JSON[] =
+    "{\n"
+    "    \"titleId\": \"GSHB00001\",\n"
+    "    \"applicationCategoryType\": 65536,\n"
+    "    \"deeplinkUri\": \"http://127.0.0.1:8085/\",\n"
+    "    \"localizedParameters\": {\n"
+    "        \"defaultLanguage\": \"en-US\",\n"
+    "        \"en-US\": {\n"
+    "            \"titleName\": \"Garlic SaveHub\"\n"
+    "        }\n"
+    "    }\n"
+    "}\n";
+
+int sceAppInstUtilInitialize(void);
+int sceAppInstUtilTerminate(void);
+int sceAppInstUtilAppInstallAll(void *);
+
+static int buf_matches_file(const char *path, const uint8_t *expected, size_t expected_len) {
+    struct stat st;
+    if (stat(path, &st) != 0 || (size_t)st.st_size != expected_len) return 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    uint8_t *buf = malloc(expected_len ? expected_len : 1);
+    if (!buf) { close(fd); return 0; }
+    size_t off = 0;
+    while (off < expected_len) {
+        ssize_t r = read(fd, buf + off, expected_len - off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        off += (size_t)r;
+    }
+    close(fd);
+    int eq = (off == expected_len && memcmp(buf, expected, expected_len) == 0);
+    free(buf);
+    return eq;
+}
+
+static int app_db_has_title(const char *title_id) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2("/system_data/priv/mms/app.db", &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return 0;
+    }
+    int found = 0;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM tbl_contentinfo WHERE titleId=?", -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, title_id, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) == SQLITE_ROW) found = sqlite3_column_int(stmt, 0) > 0;
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+    return found;
+}
+
+int savehub_install_media_shortcut(int force) {
+    const char *param_path = "/user/app/" SHORTCUT_TITLE_ID "/sce_sys/param.json";
+    const char *icon_path = "/user/app/" SHORTCUT_TITLE_ID "/sce_sys/icon0.png";
+    size_t plen = strlen(SHORTCUT_PARAM_JSON);
+
+    if (!force &&
+        buf_matches_file(param_path, (const uint8_t *)SHORTCUT_PARAM_JSON, plen) &&
+        buf_matches_file(icon_path, src_icon0_png, (size_t)src_icon0_png_len) &&
+        app_db_has_title(SHORTCUT_TITLE_ID)) {
+        return 0;
+    }
+
+    int err = sceAppInstUtilInitialize();
+    if (err != 0) {
+        printf("[SaveHub] sceAppInstUtilInitialize failed: 0x%08x\n", err);
+        savehub_trace(0, "shortcut: sceAppInstUtilInitialize err=0x%08x", err);
+        return -1;
+    }
+
+    recursive_mkdir("/user/app/" SHORTCUT_TITLE_ID "/sce_sys");
+    chmod("/user/app/" SHORTCUT_TITLE_ID, 0755);
+    chmod("/user/app/" SHORTCUT_TITLE_ID "/sce_sys", 0755);
+
+    if (write_file_atomic(param_path, (const uint8_t *)SHORTCUT_PARAM_JSON, plen) < 0 ||
+        write_file_atomic(icon_path, src_icon0_png, (size_t)src_icon0_png_len) < 0) {
+        printf("[SaveHub] Failed writing Media shortcut assets to /user/app/" SHORTCUT_TITLE_ID "\n");
+        sceAppInstUtilTerminate();
+        return -1;
+    }
+    chmod(param_path, 0644);
+    chmod(icon_path, 0644);
+
+    int (*install_title_dir)(const char *, const char *, void *) = NULL;
+    uint32_t handle = 0;
+    if (kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &handle) == 0) {
+        install_title_dir = (int (*)(const char *, const char *, void *))
+            kernel_dynlib_resolve(-1, handle, "Wudg3Xe3heE");
+    }
+    if (install_title_dir) {
+        err = install_title_dir(SHORTCUT_TITLE_ID, "/user/app/", NULL);
+    } else {
+        err = sceAppInstUtilAppInstallAll(NULL);
+    }
+    sceAppInstUtilTerminate();
+
+    if (err != 0) {
+        printf("[SaveHub] Shortcut install failed: 0x%08x\n", err);
+        savehub_trace(0, "shortcut: install err=0x%08x", err);
+        return -1;
+    }
+    printf("[SaveHub] Media tab shortcut installed (%s)\n", SHORTCUT_TITLE_ID);
+    savehub_trace(0, "shortcut: Media tab shortcut ready (%s)", SHORTCUT_TITLE_ID);
+    notify("Garlic SaveHub: Media Shortcut Ready!");
+    return 1;
+}
+
 /* ── Unlocked Routes (Fast / Network / Diagnostics / Garlic Auth) ─── */
 int savehub_ext_handle_unlocked(int sock, const char *method, const char *url,
                                 const char *req, int req_len, char *iobuf) {
     (void)iobuf;
+
+    if (pc_catalog_handle(sock, method, url, req, req_len)) {
+        return 1;
+    }
+
+    /* GET /api/check_update -> query latest GitHub release directly from PS5 (rate-limit-free) */
+    if (strcmp(method, "GET") == 0 && strcmp(url, "/api/check_update") == 0) {
+        char tag[64] = {0}, rel_url[512] = {0}, elf_url[1024] = {0}, err[256] = {0}, hb_path[MAX_PATH_LEN] = {0};
+        if (fetch_latest_github_release(tag, sizeof(tag), rel_url, sizeof(rel_url),
+                                        elf_url, sizeof(elf_url), err, sizeof(err)) < 0) {
+            char err_e[512], json[768];
+            json_escape(err, err_e, sizeof(err_e));
+            snprintf(json, sizeof(json), "{\"ok\":false,\"current_version\":\"%s\",\"error\":\"%s\"}",
+                     GARLIC_VERSION, err_e);
+            http_json(sock, json);
+            return 1;
+        }
+
+        const char *latest_clean = (tag[0] == 'v' || tag[0] == 'V') ? tag + 1 : tag;
+        int update_avail = (latest_clean[0] && compare_semver(GARLIC_VERSION, latest_clean) < 0) ? 1 : 0;
+        int hb_found = detect_homebrew_eboot(hb_path, sizeof(hb_path));
+
+        char cur_e[64], lat_e[64], rurl_e[1024], eurl_e[1536], hb_e[1536];
+        json_escape(GARLIC_VERSION, cur_e, sizeof(cur_e));
+        json_escape(latest_clean, lat_e, sizeof(lat_e));
+        json_escape(rel_url, rurl_e, sizeof(rurl_e));
+        json_escape(elf_url, eurl_e, sizeof(eurl_e));
+        json_escape(hb_path, hb_e, sizeof(hb_e));
+
+        char *json = malloc(8192);
+        if (!json) { http_json(sock, "{\"error\":\"OOM\"}"); return 1; }
+        snprintf(json, 8192,
+                 "{\"ok\":true,\"current_version\":\"%s\",\"latest_version\":\"%s\","
+                 "\"update_available\":%s,\"release_url\":\"%s\",\"elf_url\":\"%s\","
+                 "\"homebrew_found\":%s,\"homebrew_path\":\"%s\",\"notes\":\"\"}",
+                 cur_e, lat_e, update_avail ? "true" : "false",
+                 rurl_e, eurl_e, hb_found ? "true" : "false", hb_e);
+        http_json(sock, json);
+        free(json);
+        return 1;
+    }
+
+    /* POST /api/self_update -> download latest garlic-savehub.elf & stage/update on PS5 */
+    if (strcmp(method, "POST") == 0 && strcmp(url, "/api/self_update") == 0) {
+        char *body = NULL;
+        size_t blen = 0;
+        char elf_url[1024] = {0};
+        if (read_full_http_body(sock, req, req_len, &body, &blen, 8192) == 0 && body) {
+            jstr(body, "elf_url", elf_url, sizeof(elf_url));
+            free(body);
+        }
+        if (!elf_url[0]) {
+            char tag[64], rel_url[512], err[256];
+            fetch_latest_github_release(tag, sizeof(tag), rel_url, sizeof(rel_url),
+                                        elf_url, sizeof(elf_url), err, sizeof(err));
+        }
+        if (!elf_url[0] || !is_trusted_github_url(elf_url)) {
+            http_json(sock, "{\"error\":\"Missing or untrusted GitHub release ELF URL\"}");
+            return 1;
+        }
+
+        savehub_http_resp_t dl;
+        if (savehub_http_request_ex("GET", elf_url, NULL, NULL, 0,
+                                    32u * 1024u * 1024u, 0, &dl) < 0) {
+            char err_e[512], json[768];
+            json_escape(dl.error, err_e, sizeof(err_e));
+            savehub_http_free(&dl);
+            snprintf(json, sizeof(json), "{\"error\":\"Update download failed: %s\"}", err_e);
+            http_json(sock, json);
+            return 1;
+        }
+        if (dl.status_code != 200 || !dl.body || dl.body_len < 262144 ||
+            memcmp(dl.body, "\x7f" "ELF", 4) != 0 || dl.body[4] != 2) {
+            int sc = dl.status_code;
+            size_t got = dl.body_len;
+            savehub_http_free(&dl);
+            char json[256];
+            snprintf(json, sizeof(json),
+                     "{\"error\":\"Invalid ELF payload from GitHub (HTTP %d, %zu bytes)\"}", sc, got);
+            http_json(sock, json);
+            return 1;
+        }
+
+        const char *saved_elf = "/data/savehub/updates/garlic-savehub.elf";
+        if (write_file_atomic(saved_elf, dl.body, dl.body_len) < 0) {
+            savehub_http_free(&dl);
+            http_json(sock, "{\"error\":\"Failed writing updated ELF to /data/savehub/updates/\"}");
+            return 1;
+        }
+
+        char updated_targets[1024] = {0};
+        if (access("/data/homebrew/GarlicSaveHub", F_OK) == 0) {
+            if (access("/data/homebrew/GarlicSaveHub/eboot.elf", F_OK) == 0) {
+                recursive_mkdir(BACKUP_ROOT);
+                copy_file("/data/homebrew/GarlicSaveHub/eboot.elf", BACKUP_ROOT "/eboot_prev.elf");
+            }
+            if (write_file_atomic("/data/homebrew/GarlicSaveHub/eboot.elf", dl.body, dl.body_len) == 0) {
+                strncat(updated_targets, "/data/homebrew/GarlicSaveHub/eboot.elf",
+                        sizeof(updated_targets) - strlen(updated_targets) - 1);
+            }
+        }
+        for (int u = 0; u < 8; u++) {
+            char hd[MAX_PATH_LEN], hp[MAX_PATH_LEN];
+            snprintf(hd, sizeof(hd), "/mnt/usb%d/homebrew/GarlicSaveHub", u);
+            snprintf(hp, sizeof(hp), "%s/eboot.elf", hd);
+            if (access(hd, F_OK) == 0 && write_file_atomic(hp, dl.body, dl.body_len) == 0) {
+                if (updated_targets[0]) {
+                    strncat(updated_targets, ", ", sizeof(updated_targets) - strlen(updated_targets) - 1);
+                }
+                strncat(updated_targets, hp, sizeof(updated_targets) - strlen(updated_targets) - 1);
+            }
+        }
+
+        size_t dl_sz = dl.body_len;
+        savehub_http_free(&dl);
+        savehub_trace(20, "self_update: downloaded %zu bytes (targets=%s)", dl_sz,
+                      updated_targets[0] ? updated_targets : saved_elf);
+        notify("SaveHub: Update downloaded (%zu KB) — restart app to apply", dl_sz / 1024);
+
+        char tgt_e[1536], json[2048];
+        json_escape(updated_targets, tgt_e, sizeof(tgt_e));
+        snprintf(json, sizeof(json),
+                 "{\"ok\":true,\"bytes\":%zu,\"saved_elf\":\"%s\",\"updated_targets\":\"%s\",\"restart_required\":true}",
+                 dl_sz, saved_elf, tgt_e);
+        http_json(sock, json);
+        return 1;
+    }
+
+    /* POST /api/install_shortcut -> install/repair Media tab home screen tile */
+    if (strcmp(method, "POST") == 0 && strcmp(url, "/api/install_shortcut") == 0) {
+        int rc = savehub_install_media_shortcut(1);
+        if (rc < 0) {
+            http_json(sock, "{\"error\":\"Failed installing Media tab shortcut (check logs)\"}");
+            return 1;
+        }
+        http_json(sock, "{\"ok\":true,\"title_id\":\"GSHB00001\"}");
+        return 1;
+    }
 
     /* POST /api/open_browser */
     if (strcmp(method, "POST") == 0 && strcmp(url, "/api/open_browser") == 0) {
@@ -1498,7 +1877,7 @@ int savehub_ext_handle_unlocked(int sock, const char *method, const char *url,
         const char *html = resp.body ? (const char *)resp.body : "";
         if (strstr(html, "auth-login") != NULL || strstr(html, "Sign In to") != NULL) {
             savehub_http_free(&resp);
-            http_json(sock, "{\"error\":\"Not signed in to GarlicSaves. Sign in under Tab 4 first.\",\"auth_required\":true}");
+            http_json(sock, "{\"error\":\"Not signed in to GarlicSaves. Open Settings to sign in first.\",\"auth_required\":true}");
             return 1;
         }
 
@@ -1691,6 +2070,10 @@ int savehub_ext_handle_locked(int sock, const char *method, const char *url,
                               const char *req, int req_len, char *iobuf) {
     (void)iobuf;
 
+    if (pc_catalog_handle_locked(sock, method, url, req, req_len)) {
+        return 1;
+    }
+
     /* GET /api/diag_probe?idx=5&stage=N -> trace mount stages on /data scratch copy */
     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/diag_probe", 15) == 0) {
         char idx_s[32] = {0}, stg_s[32] = {0};
@@ -1717,6 +2100,7 @@ int savehub_ext_handle_locked(int sock, const char *method, const char *url,
 
         int pfsmgr_ok = (access("/dev/pfsmgr", F_OK) == 0);
         int pfsctl_ok = (access("/dev/pfsctldev", F_OK) == 0 || access("/dev/pfsctl", F_OK) == 0);
+        int shortcut_ok = app_db_has_title(SHORTCUT_TITLE_ID);
         int snap_count = count_snapshots_in(BACKUP_ROOT);
 
         char usb_json[128] = "[";
@@ -1744,12 +2128,12 @@ int savehub_ext_handle_locked(int sock, const char *method, const char *url,
         }
         snprintf(usb_json + upos, sizeof(usb_json) - (size_t)upos, "]");
 
-        char json[1536];
+        char json[1664];
         snprintf(json, sizeof(json),
-                 "{\"ok\":true,\"port\":%d,\"ppr_create\":%s,\"pfsmgr\":%s,\"pfsctl\":%s,"
+                 "{\"ok\":true,\"version\":\"%s\",\"port\":%d,\"shortcut_installed\":%s,\"ppr_create\":%s,\"pfsmgr\":%s,\"pfsctl\":%s,"
                  "\"save_count\":%d,\"snapshot_count\":%d,\"usb\":%s,"
                  "\"account\":{\"ok\":%s,\"uid\":\"%s\",\"username\":\"%s\",\"account_id\":\"%016llX\",\"error\":\"%s\"}}",
-                 g_port, g_pprCreate ? "true" : "false",
+                 GARLIC_VERSION, g_port, shortcut_ok ? "true" : "false", g_pprCreate ? "true" : "false",
                  pfsmgr_ok ? "true" : "false", pfsctl_ok ? "true" : "false",
                  g_save_count, snap_count, usb_json,
                  acc_ok ? "true" : "false", uid_hex, uname_e,
@@ -1876,6 +2260,27 @@ int savehub_ext_handle_locked(int sock, const char *method, const char *url,
         char id_e[768], json[896];
         json_escape(snap_id, id_e, sizeof(id_e));
         snprintf(json, sizeof(json), "{\"ok\":true,\"id\":\"%s\"}", id_e);
+        http_json(sock, json);
+        return 1;
+    }
+
+    /* POST /api/delete_slot?idx=N -> snapshots first, then removes save slot + savedata.db entry */
+    if (strcmp(method, "POST") == 0 && strncmp(url, "/api/delete_slot", 16) == 0) {
+        char idx_s[16] = {0};
+        query_param(url, "idx", idx_s, sizeof(idx_s));
+        int idx = idx_s[0] ? atoi(idx_s) : -1;
+        scan_saves();
+        char snap_id[384] = {0}, err[256] = {0};
+        if (savehub_delete_slot_locked(idx, snap_id, sizeof(snap_id), err, sizeof(err)) < 0) {
+            char err_e[512], json[640];
+            json_escape(err, err_e, sizeof(err_e));
+            snprintf(json, sizeof(json), "{\"error\":\"%s\"}", err_e);
+            http_json(sock, json);
+            return 1;
+        }
+        char id_e[768], json[896];
+        json_escape(snap_id, id_e, sizeof(id_e));
+        snprintf(json, sizeof(json), "{\"ok\":true,\"snapshot_id\":\"%s\"}", id_e);
         http_json(sock, json);
         return 1;
     }
@@ -2276,7 +2681,7 @@ int savehub_ext_handle_locked(int sock, const char *method, const char *url,
         if (resp.status_code != 200 || resp.body_len < 22 ||
             resp.body[0] != 0x50 || resp.body[1] != 0x4b) {
             savehub_http_free(&resp);
-            http_json(sock, "{\"error\":\"GarlicSaves returned non-ZIP response (check sign-in under Tab 4)\"}");
+            http_json(sock, "{\"error\":\"GarlicSaves returned non-ZIP response (check your GarlicSaves sign-in in Settings)\",\"auth_required\":true}");
             return 1;
         }
         char label[64];

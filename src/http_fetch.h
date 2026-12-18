@@ -23,6 +23,19 @@ int savehub_http_request(const char *method,
                          size_t max_bytes,
                          savehub_http_resp_t *resp);
 
+typedef int (*savehub_http_progress_fn)(size_t received, int64_t total, void *userdata);
+
+int savehub_http_request_prog(const char *method,
+                              const char *url,
+                              const char *extra_headers,
+                              const void *req_body,
+                              size_t req_body_len,
+                              size_t max_bytes,
+                              int use_garlic_cookies,
+                              savehub_http_progress_fn prog_cb,
+                              void *prog_ctx,
+                              savehub_http_resp_t *resp);
+
 int savehub_http_request_ex(const char *method,
                             const char *url,
                             const char *extra_headers,
